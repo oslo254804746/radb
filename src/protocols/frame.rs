@@ -9,6 +9,17 @@ pub fn build_command_packet(command: &str) -> Vec<u8> {
     packet
 }
 
+pub fn try_build_command_packet(command: &str) -> AdbResult<Vec<u8>> {
+    let cmd_bytes = command.as_bytes();
+    if cmd_bytes.len() > 0xffff {
+        return Err(AdbError::protocol_error(format!(
+            "ADB command exceeds 65535-byte length prefix limit ({} bytes)",
+            cmd_bytes.len()
+        )));
+    }
+    Ok(build_command_packet(command))
+}
+
 pub fn parse_length_prefix(data: &[u8]) -> AdbResult<usize> {
     if data.len() != 4 {
         return Err(AdbError::protocol_error("Invalid length prefix"));

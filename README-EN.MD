@@ -3,129 +3,102 @@
 [![crates.io](https://img.shields.io/crates/v/radb)](https://crates.io/crates/radb)
 [![Docs](https://docs.rs/radb/badge.svg)](https://docs.rs/radb)
 
-A Rust implementation of [openatx/adbutils](https://github.com/openatx/adbutils) —— a library for interacting with Android devices using ADB (Android Debug Bridge).
+A production-grade async Rust implementation of [openatx/adbutils](https://github.com/openatx/adbutils) for interacting with Android devices using ADB (Android Debug Bridge).
 
 ## 📌 Project Overview
 
-`radb` is an ADB utility library implemented in Rust, inspired by Python's [adbutils](https://github.com/openatx/adbutils), designed to provide developers with a simple, efficient, and type-safe way to interact with Android devices.
-
-The library supports both synchronous and asynchronous modes, and encapsulates common ADB operation commands such as device management, file transfer, shell command execution, log capture, and more.
+`radb` is a production-grade async ADB client library built on Rust + Tokio, accompanied by a coexisting `blocking` synchronous wrapper. It covers hotplug device tracking, native `sync:SEND`/`RECV` file transfers, raw `exec:` binary streams, multiplexed `shell,v2,raw:` sessions, and full `forward`/`reverse` lifecycle management.
 
 ## 🚀 Quick Start
 
 ### Add Dependency
 
-Add the following to your [Cargo.toml](file://C:\Users\wangbaofeng\RustroverProjects\radb\Cargo.toml) file to include `radb`:
-
 ```toml
 [dependencies]
-radb = "0.1.7"
+radb = "0.2.0"
 ```
 
 ### Example Code
 
-#### Get Device List (blocking, default)
+#### Async API (Default)
 
-```rust
+```rust,no_run
 use radb::{AdbClient, AdbResult};
 
+#[tokio::main]
+async fn main() -> AdbResult<()> {
+    let client = AdbClient::connect("127.0.0.1:5037").await?;
+    let devices = client.list_devices().await?;
+
+    for device in devices {
+        println!("{:?} ({:?})", device.serial, device.state);
+        let output = device.shell_v2(["echo", "Hello Android"]).await?;
+        println!("stdout={} exit={:?}", output.stdout_string_lossy(), output.exit_code);
+    }
+
+    Ok(())
+}
+```
+
+#### Blocking API (Optional `--features blocking`, coexists with async)
+
+```rust,no_run
+# #[cfg(feature = "blocking")]
+# mod blocking_example {
+use radb::blocking::AdbClient;
+use radb::AdbResult;
+
 fn main() -> AdbResult<()> {
-    let mut client = AdbClient::connect("127.0.0.1:5037")?;
+    let client = AdbClient::connect("127.0.0.1:5037")?;
     let mut devices = client.iter_devices()?;
 
-    if let Some(mut device) = devices.next() {
-        println!("{:#?}", &device.serial);
+    if let Some(device) = devices.next() {
+        println!("{:?} ({:?})", device.serial, device.state);
         let output = device.shell(["echo", "Hello Android"])?;
         println!("{}", output);
     }
 
     Ok(())
 }
-```
-
-#### Get Device List (Tokio async)
-
-```rust
-use radb::{AdbClient, AdbResult};
-
-#[tokio::main]
-async fn main() -> AdbResult<()> {
-    let mut client = AdbClient::connect("127.0.0.1:5037").await?;
-    let devices = client.list_devices().await?;
-
-    for mut device in devices {
-        println!("{:#?}", &device.serial);
-        let output = device.shell(["echo", "Hello Android"]).await?;
-        println!("{}", output);
-    }
-
-    Ok(())
-}
+# }
 ```
 
 ## ✅ Supported Features
 
 | Feature | Description |
 |---------|-------------|
-| ✅ Device Management | List connected devices, get device status, get device by serial number or transport ID |
-| ✅ ADB Server Control | Get version, start/stop server, connect/disconnect devices |
-| ✅ Shell Execution | Run shell commands on device |
-| ✅ File Operations | Push files to device, pull files from device, list directory contents |
-| ✅ Network Control | Set TCP/IP mode, port forwarding, and reverse forwarding |
-| ✅ UI Automation | Simulate click, swipe, key events |
-| ✅ App Management | Install, uninstall applications |
-| ✅ Log Capture | Real-time device log capture (logcat) |
-| ✅ Screenshot | Capture device screen screenshots |
-| ✅ Device Control | Turn screen on/off, toggle airplane mode, Wi-Fi, etc. |
+| ✅ Short-Lived Connections | `AdbClient` stores `SocketAddr` and opens independent connections per request, eliminating single-socket `EOF` |
+| ✅ Device & Hotplug Tracking | `devices` / `devices_long` (typed `DeviceState` and `u64` `transport_id`), `track_devices` / `track_devices_long` |
+| ✅ Shell & Binary Streams | `shell`, `exec_stream` / `exec_bytes` (zero `\r\n` mangling), `shell_v2_session` / `shell_v2` |
+| ✅ Native File Sync | Native `sync:SEND` / `sync:RECV` / `STAT` / `LIST` (zero external `adb` subprocesses) |
+| ✅ Port Forwarding & Direct Sockets | `forward` / `forward_list` / `forward_remove` / `forward_remove_all`, `reverse` / `reverse_list` / `reverse_remove` / `reverse_remove_all`, `create_connection` |
+| ✅ Zero-Tempfile Screenshots | Returns raw PNG `Vec<u8>` via `exec:screencap -p` by default, with optional `image` decoding to `RgbImage` |
 
 ## 🔧 Feature Flags
 
-`radb` provides the following feature flags for selective use:
-
-- `blocking`: Enable synchronous API (default)
-- `tokio_async`: Enable asynchronous API support (requires `tokio` runtime)
-
-You can choose to enable different features based on your needs:
-
-```toml
-[dependencies.radb]
-version = "0.1.7"
-features = ["tokio_async"]
-```
-
-`blocking` and `tokio_async` cannot be enabled at the same time. Both public APIs share the same ADB command construction, response parsing, and sync file-transfer core; only connection handling, IO, and `await` adaptation are runtime-specific. `AdbClient::default()` and `AdbClient::new(...)` remain available for compatibility, but they panic on connection failure; new code should prefer `AdbClient::connect(...)`.
+- `tokio_async` (default): Compatibility feature flag; core async API is always available
+- `blocking`: Enables the `radb::blocking` synchronous wrapper (can be enabled alongside `tokio_async` and all other features)
+- `image`: Enables `AdbDevice::screenshot_image` returning a decoded `image::RgbImage`
+- `http`: Enables `AdbDevice::install` to download and install APKs from HTTP/HTTPS URLs
 
 ## 🧪 Testing
 
-Default tests do not require a physical device:
+Default tests include full local Mock ADB Server protocol integration tests and do not require a physical device:
 
 ```powershell
-cargo test --lib
-cargo test --test protocol_regressions
-cargo test --no-run
+cargo test --workspace
+cargo test --workspace --all-features
 ```
 
-Hardware integration tests are opt-in with `RADB_TEST_SERIAL`:
+Hardware integration tests require setting `RADB_TEST_SERIAL` explicitly:
 
 ```powershell
 $env:RADB_TEST_SERIAL="emulator-5554"
-cargo test --test blocking_integration
-cargo test --no-default-features --features tokio_async --test async_integration
+cargo test --test async_integration
+cargo test --features blocking --test blocking_integration
 ```
 
-When `RADB_TEST_SERIAL` is not set, hardware tests return early.
-
-## 📦 Documentation
-
-For complete API documentation, please visit [docs.rs/radb](https://docs.rs/radb).
-
-## 📦 Crates Link
-
-- [Crates.io](https://crates.io/crates/radb)
-
-## 🛠 Contributing
-
-Pull requests and issues are welcome! If you have feature suggestions or find bugs, please feel free to submit them.
+When `RADB_TEST_SERIAL` is not set, hardware tests skip automatically.
 
 ## 📄 License
 

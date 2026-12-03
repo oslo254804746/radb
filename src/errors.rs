@@ -71,6 +71,10 @@ pub enum AdbError {
     #[error("Anyhow error: {0}")]
     Anyhow(#[from] anyhow::Error),
 
+    /// 不支持的操作或未启用的特性
+    #[error("Unsupported operation: {message}")]
+    Unsupported { message: String },
+
     /// 其他未分类错误
     #[error("Unknown error: {message}")]
     Unknown { message: String },
@@ -164,6 +168,13 @@ impl AdbError {
         }
     }
 
+    /// 创建不支持错误
+    pub fn unsupported<S: Into<String>>(message: S) -> Self {
+        AdbError::Unsupported {
+            message: message.into(),
+        }
+    }
+
     /// 创建未知错误
     pub fn unknown<S: Into<String>>(message: S) -> Self {
         AdbError::Unknown {
@@ -211,6 +222,7 @@ impl AdbError {
             AdbError::ParseInt(_) => "PARSE_INT_ERROR",
             AdbError::SystemTime(_) => "SYSTEM_TIME_ERROR",
             AdbError::Anyhow(_) => "ANYHOW_ERROR",
+            AdbError::Unsupported { .. } => "UNSUPPORTED",
             AdbError::Unknown { .. } => "UNKNOWN_ERROR",
         }
     }

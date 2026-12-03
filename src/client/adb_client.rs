@@ -1,246 +1,295 @@
+use crate::beans::{DeviceLong, DeviceShort, ForwardItem};
 use crate::client::adb_device::AdbDevice;
 use crate::client::common;
+use crate::errors::{AdbError, AdbResult};
+use crate::protocols::tokio_async::AdbProtocol;
+use async_stream::stream;
+use futures_core::Stream;
+use futures_util::stream;
 use std::fmt::Debug;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::time::Duration;
+use tokio::net::{lookup_host, TcpStream, ToSocketAddrs};
 
-#[cfg(feature = "tokio_async")]
-use tokio::net::{TcpStream, ToSocketAddrs};
+/// Default ADB server TCP address (`127.0.0.1:5037`).
+pub const DEFAULT_ADB_ADDR: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5037));
 
-use crate::errors::AdbResult;
-
-#[cfg(feature = "blocking")]
-use std::net::{TcpStream, ToSocketAddrs};
-
-const DEFAULT_ADB_ADDR: &str = "127.0.0.1:5037";
-
+/// Production-grade asynchronous ADB server client.
+///
+/// Instead of holding a single persistent TCP stream (which causes `EOF` errors
+/// after the ADB server closes the connection following a `host:*` request),
+/// `AdbClient` stores the ADB server [`SocketAddr`] and establishes a fresh TCP
+/// connection for every request or long-lived stream.
+#[derive(Debug, Clone)]
 pub struct AdbClient {
-    pub stream: TcpStream,
+    addr: SocketAddr,
+    connect_timeout: Option<Duration>,
+}
+
+impl Default for AdbClient {
+    fn default() -> Self {
+        Self::new(DEFAULT_ADB_ADDR)
+    }
 }
 
 impl AdbClient {
-    pub fn parse_device_list_lines<T>(
-        lines: &str,
-        addr: T,
-    ) -> AdbResult<Vec<AdbDevice<impl ToSocketAddrs + Clone + Debug>>>
+    /// Create a new `AdbClient` targeting `addr` without performing network I/O.
+    pub fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            connect_timeout: None,
+        }
+    }
+
+    /// Configure an optional connection timeout applied when opening TCP streams
+    /// to the ADB server (does not impose idle read timeouts on long-lived streams).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Return the configured ADB server socket address.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Return the configured connection timeout, if any.
+    pub fn connect_timeout(&self) -> Option<Duration> {
+        self.connect_timeout
+    }
+
+    /// Resolve an address into a `SocketAddr` without opening a probe TCP connection.
+    pub async fn from_addr<A>(addr: A) -> AdbResult<Self>
+    where
+        A: ToSocketAddrs,
+    {
+        let resolved = lookup_host(addr)
+            .await?
+            .next()
+            .ok_or_else(|| AdbError::connection_failed("Failed to resolve ADB server address"))?;
+        Ok(Self::new(resolved))
+    }
+
+    /// Connect to an ADB server address, verifying TCP reachability and storing
+    /// the resolved [`SocketAddr`] for subsequent per-request connections.
+    pub async fn connect<A>(addr: A) -> AdbResult<Self>
+    where
+        A: ToSocketAddrs,
+    {
+        let stream = TcpStream::connect(addr).await?;
+        let peer_addr = stream.peer_addr()?;
+        drop(stream);
+        Ok(Self::new(peer_addr))
+    }
+
+    /// Connect to an ADB server address with an explicit TCP connect timeout.
+    pub async fn connect_with_timeout<A>(addr: A, timeout: Duration) -> AdbResult<Self>
+    where
+        A: ToSocketAddrs,
+    {
+        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| AdbError::timeout(timeout.as_secs().max(1)))??;
+        let peer_addr = stream.peer_addr()?;
+        drop(stream);
+        Ok(Self::new(peer_addr).with_timeout(timeout))
+    }
+
+    async fn open_stream(&self) -> AdbResult<TcpStream> {
+        if let Some(timeout) = self.connect_timeout {
+            tokio::time::timeout(timeout, TcpStream::connect(self.addr))
+                .await
+                .map_err(|_| AdbError::timeout(timeout.as_secs().max(1)))?
+                .map_err(AdbError::from)
+        } else {
+            Ok(TcpStream::connect(self.addr).await?)
+        }
+    }
+
+    /// Create an [`AdbDevice`] handle targeting a device by serial number.
+    pub fn device<S: Into<String>>(&self, serial: S) -> AdbDevice {
+        let mut device = AdbDevice::new(serial, self.addr);
+        device.connect_timeout = self.connect_timeout;
+        device
+    }
+
+    /// Create an [`AdbDevice`] handle targeting a device by 64-bit `transport_id`.
+    pub fn device_by_transport_id(&self, transport_id: u64) -> AdbDevice {
+        let mut device = AdbDevice::with_transport_id(transport_id, self.addr);
+        device.connect_timeout = self.connect_timeout;
+        device
+    }
+
+    /// Build an [`AdbDevice`] handle from a [`DeviceShort`] entry.
+    pub fn device_from_short(&self, info: &DeviceShort) -> AdbDevice {
+        let mut device = AdbDevice::from_device_short(info, self.addr);
+        device.connect_timeout = self.connect_timeout;
+        device
+    }
+
+    /// Build an [`AdbDevice`] handle from a [`DeviceLong`] entry.
+    pub fn device_from_long(&self, info: &DeviceLong) -> AdbDevice {
+        let mut device = AdbDevice::from_device_long(info, self.addr);
+        device.connect_timeout = self.connect_timeout;
+        device
+    }
+
+    /// Parse `host:devices` lines into [`AdbDevice`] handles while preserving device state.
+    pub fn parse_device_list_lines<T>(lines: &str, addr: T) -> AdbResult<Vec<AdbDevice<T>>>
     where
         T: ToSocketAddrs + Clone + Debug,
     {
-        let mut devices = vec![];
-        for entry in common::parse_device_list(lines) {
-            devices.push(AdbDevice::new(entry.serial, addr.clone()));
-        }
-        Ok(devices)
+        Ok(common::parse_device_short_list(lines)
+            .into_iter()
+            .map(|entry| AdbDevice::from_device_short(&entry, addr.clone()))
+            .collect())
     }
-}
 
-#[cfg(feature = "tokio_async")]
-pub mod async_impl {
-    use crate::client::adb_client::DEFAULT_ADB_ADDR;
-    use crate::client::{AdbClient, AdbDevice};
-    use crate::errors::{AdbError, AdbResult};
-    use crate::protocols::AdbProtocol;
-    use anyhow::anyhow;
-    use futures_core::Stream;
-    use futures_util::stream;
-    use std::fmt::Debug;
-    use tokio::net::{TcpStream, ToSocketAddrs};
+    /// Parse `host:devices-l` lines into [`AdbDevice`] handles while preserving state,
+    /// `transport_id`, and device properties (`usb`, `product`, `model`, `device`).
+    pub fn parse_device_long_lines<T>(lines: &str, addr: T) -> AdbResult<Vec<AdbDevice<T>>>
+    where
+        T: ToSocketAddrs + Clone + Debug,
+    {
+        Ok(common::parse_device_long_list(lines)
+            .into_iter()
+            .map(|entry| AdbDevice::from_device_long(&entry, addr.clone()))
+            .collect())
+    }
 
-    impl AdbClient {
-        pub async fn connect<T>(addr: T) -> AdbResult<Self>
-        where
-            T: ToSocketAddrs,
-        {
-            let stream = TcpStream::connect(addr).await?;
-            Ok(Self { stream })
+    /// Query `host:version` and return the decimal server protocol version string.
+    pub async fn server_version(&self) -> AdbResult<String> {
+        let mut stream = self.open_stream().await?;
+        stream.send_cmd_then_check_okay("host:version").await?;
+        let version_string = stream.read_response().await?;
+        let version = usize::from_str_radix(version_string.trim(), 16)?;
+        Ok(version.to_string())
+    }
+
+    /// Shut down the ADB server (`host:kill`).
+    pub async fn server_kill(&self) -> AdbResult<()> {
+        let mut stream = self.open_stream().await?;
+        stream.send_cmd_then_check_okay("host:kill").await?;
+        Ok(())
+    }
+
+    /// Connect the ADB server to a networked device (`host:connect:<addr>`).
+    pub async fn connect_device(&self, serial: &str) -> AdbResult<String> {
+        if serial.is_empty() {
+            return Err(AdbError::protocol_error("serial must not be empty"));
         }
+        let mut stream = self.open_stream().await?;
+        let command = format!("host:connect:{}", serial);
+        stream.send_cmd_then_check_okay(&command).await?;
+        stream.read_response().await
+    }
 
-        pub async fn default() -> Self {
-            Self::connect(DEFAULT_ADB_ADDR).await.unwrap()
+    /// Disconnect a networked device from the ADB server (`host:disconnect:<addr>`).
+    pub async fn disconnect_device(&self, serial: &str) -> AdbResult<String> {
+        if serial.is_empty() {
+            return Err(AdbError::protocol_error("serial must not be empty"));
         }
+        let mut stream = self.open_stream().await?;
+        let command = format!("host:disconnect:{}", serial);
+        stream.send_cmd_then_check_okay(&command).await?;
+        stream.read_response().await
+    }
 
-        pub async fn new<T>(addr: T) -> Self
-        where
-            T: ToSocketAddrs,
-        {
-            Self::connect(addr).await.unwrap()
-        }
+    /// Query `host:devices` and return typed [`DeviceShort`] entries with complete [`crate::beans::DeviceState`].
+    pub async fn devices(&self) -> AdbResult<Vec<DeviceShort>> {
+        let mut stream = self.open_stream().await?;
+        stream.send_cmd_then_check_okay("host:devices").await?;
+        let resp = stream.read_response().await?;
+        Ok(common::parse_device_short_list(&resp))
+    }
 
-        /// 以迭代器的形式列出所有连接的 ADB 设备。
-        ///
-        /// # 返回值
-        /// 返回一个设备迭代器，如果获取设备列表失败，则返回错误。
-        pub async fn iter_devices(
-            &mut self,
-        ) -> impl Stream<Item = AdbDevice<impl ToSocketAddrs + Clone + Debug>> {
-            let devices = self
-                .list_devices()
-                .await
-                .map_err(|e| anyhow!("Get Device List Error {}", e))
-                .unwrap();
-            stream::iter(devices)
-        }
+    /// Query `host:devices-l` and return typed [`DeviceLong`] entries with state,
+    /// `usb`, `product`, `model`, `device`, and 64-bit `transport_id`.
+    pub async fn devices_long(&self) -> AdbResult<Vec<DeviceLong>> {
+        let mut stream = self.open_stream().await?;
+        stream.send_cmd_then_check_okay("host:devices-l").await?;
+        let resp = stream.read_response().await?;
+        Ok(common::parse_device_long_list(&resp))
+    }
 
-        /// 获取 ADB 服务器的版本号。
-        ///
-        /// # 返回值
-        /// 返回服务器的版本号字符串，如果获取失败，则返回错误。
-        pub async fn server_version(&mut self) -> AdbResult<String> {
-            let command = "host:version";
-            self.stream.send_cmd_then_check_okay(command).await?;
-            let version_string = self.stream.read_response().await?;
-            let version = usize::from_str_radix(&version_string, 16)?;
-            Ok(version.to_string())
-        }
+    /// Query `host:devices` and return [`AdbDevice`] handles with populated [`crate::beans::DeviceState`].
+    pub async fn list_devices(&self) -> AdbResult<Vec<AdbDevice>> {
+        let devices = self.devices().await?;
+        Ok(devices
+            .iter()
+            .map(|entry| self.device_from_short(entry))
+            .collect())
+    }
 
-        /// 关闭 ADB 服务器。
-        ///
-        /// # 返回值
-        /// 如果关闭成功，则返回空结果，否则返回错误。
-        pub async fn server_kill(&mut self) -> AdbResult<()> {
-            let command = "host:kill";
-            self.stream.send_cmd_then_check_okay(command).await?;
-            Ok(())
-        }
+    /// Query `host:devices-l` and return [`AdbDevice`] handles with populated state,
+    /// `transport_id`, and metadata properties.
+    pub async fn list_devices_long(&self) -> AdbResult<Vec<AdbDevice>> {
+        let devices = self.devices_long().await?;
+        Ok(devices
+            .iter()
+            .map(|entry| self.device_from_long(entry))
+            .collect())
+    }
 
-        /// 连接到指定的 ADB 设备。
-        ///
-        /// # 参数
-        /// - `serial`: 设备的序列号，用于指定要连接的设备。
-        ///
-        /// # 返回值
-        /// 返回连接结果的字符串表示，如果连接失败，则返回错误。
-        pub async fn connect_device(&mut self, serial: &str) -> AdbResult<String> {
-            let command = format!("host:connect:{}", serial);
-            self.stream.send_cmd_then_check_okay(&command).await?;
-            let result = self.stream.read_response().await?;
-            Ok(result)
-        }
+    /// List all devices as an async stream.
+    pub async fn iter_devices(&self) -> AdbResult<impl Stream<Item = AdbDevice>> {
+        let devices = self.list_devices().await?;
+        Ok(stream::iter(devices))
+    }
 
-        /// 断开与指定 ADB 设备的连接。
-        ///
-        /// # 参数
-        /// - `serial`: 设备的序列号，用于指定要断开连接的设备。
-        ///
-        /// # 返回值
-        /// 返回断开连接结果的字符串表示，如果断开连接失败，则返回错误。
-        pub async fn disconnect_device(&mut self, serial: &str) -> AdbResult<String> {
-            if serial.is_empty() {
-                return Err(AdbError::from_display("serial is empty"));
+    /// List all host port-forwarding rules across all devices (`host:list-forward`).
+    pub async fn forward_list(&self) -> AdbResult<Vec<ForwardItem>> {
+        let mut stream = self.open_stream().await?;
+        stream.send_cmd_then_check_okay("host:list-forward").await?;
+        let resp = stream.read_response().await?;
+        Ok(common::extract_forward_item_from_output(&resp))
+    }
+
+    /// Open a long-lived `host:track-devices` connection and stream real-time
+    /// device list snapshots on every USB/wireless plug, unplug, or state change.
+    pub async fn track_devices(
+        &self,
+    ) -> AdbResult<impl Stream<Item = AdbResult<Vec<DeviceShort>>>> {
+        let mut conn = self.open_stream().await?;
+        conn.send_cmd_then_check_okay("host:track-devices").await?;
+        Ok(stream! {
+            loop {
+                match conn.read_response_opt().await {
+                    Ok(Some(payload)) => {
+                        yield Ok(common::parse_device_short_list(&payload));
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        yield Err(err);
+                        break;
+                    }
+                }
             }
-            let command = format!("host:disconnect:{}", serial);
-            self.stream.send_cmd_then_check_okay(&command).await?;
-            self.stream.read_response().await
-        }
-
-        pub async fn list_devices(
-            &mut self,
-        ) -> AdbResult<Vec<AdbDevice<impl ToSocketAddrs + Clone + Debug>>> {
-            self.stream.send_cmd_then_check_okay("host:devices").await?;
-            let resp = self.stream.read_response().await?;
-            Self::parse_device_list_lines(&resp, self.stream.peer_addr()?)
-        }
-    }
-}
-
-#[cfg(feature = "blocking")]
-pub mod blocking_impl {
-    use crate::client::adb_client::DEFAULT_ADB_ADDR;
-    use crate::client::{AdbClient, AdbDevice};
-    use crate::errors::{AdbError, AdbResult};
-    use crate::protocols::AdbProtocol;
-    use std::fmt::Debug;
-    use std::net::{TcpStream, ToSocketAddrs};
-
-    impl Default for AdbClient {
-        fn default() -> Self {
-            Self::new(DEFAULT_ADB_ADDR)
-        }
+        })
     }
 
-    impl AdbClient {
-        pub fn connect<T>(addr: T) -> AdbResult<Self>
-        where
-            T: ToSocketAddrs,
-        {
-            let stream = TcpStream::connect(addr)?;
-            Ok(Self { stream })
-        }
-
-        pub fn new<T>(addr: T) -> Self
-        where
-            T: ToSocketAddrs,
-        {
-            Self::connect(addr).unwrap()
-        }
-
-        /// 以迭代器的形式列出所有连接的 ADB 设备。
-        ///
-        /// # 返回值
-        /// 返回一个设备迭代器，如果获取设备列表失败，则返回错误。
-        pub fn iter_devices(
-            &mut self,
-        ) -> AdbResult<impl Iterator<Item = AdbDevice<impl ToSocketAddrs + Clone + Debug>>>
-        {
-            Ok(self.list_devices()?.into_iter())
-        }
-
-        pub fn list_devices(
-            &mut self,
-        ) -> AdbResult<Vec<AdbDevice<impl ToSocketAddrs + Clone + Debug>>> {
-            self.stream.send_cmd_then_check_okay("host:devices")?;
-            let resp = self.stream.read_response()?;
-            Self::parse_device_list_lines(&resp, self.stream.peer_addr()?)
-        }
-
-        /// 获取 ADB 服务器的版本号。
-        ///
-        /// # 返回值
-        /// 返回服务器的版本号字符串，如果获取失败，则返回错误。
-        pub fn server_version(&mut self) -> AdbResult<String> {
-            let command = "host:version";
-            self.stream.send_cmd_then_check_okay(command)?;
-            let version_string = self.stream.read_response()?;
-            let version = usize::from_str_radix(&version_string, 16)?;
-            Ok(version.to_string())
-        }
-
-        /// 关闭 ADB 服务器。
-        ///
-        /// # 返回值
-        /// 如果关闭成功，则返回空结果，否则返回错误。
-        pub fn server_kill(&mut self) -> AdbResult<()> {
-            let command = "host:kill";
-            self.stream.send_cmd_then_check_okay(command)?;
-            Ok(())
-        }
-
-        /// 连接到指定的 ADB 设备。
-        ///
-        /// # 参数
-        /// - `serial`: 设备的序列号，用于指定要连接的设备。
-        ///
-        /// # 返回值
-        /// 返回连接结果的字符串表示，如果连接失败，则返回错误。
-        pub fn connect_device(&mut self, serial: &str) -> AdbResult<String> {
-            let command = format!("host:connect:{}", serial);
-            self.stream.send_cmd_then_check_okay(&command)?;
-            let result = self.stream.read_response()?;
-            Ok(result)
-        }
-
-        /// 断开与指定 ADB 设备的连接。
-        ///
-        /// # 参数
-        /// - `serial`: 设备的序列号，用于指定要断开连接的设备。
-        ///
-        /// # 返回值
-        /// 返回断开连接结果的字符串表示，如果断开连接失败，则返回错误。
-        pub fn disconnect_device(&mut self, serial: &str) -> AdbResult<String> {
-            if serial.is_empty() {
-                return Err(AdbError::from_display("serial is empty"));
+    /// Open a long-lived `host:track-devices-l` connection and stream detailed
+    /// device snapshots (including `transport_id: Option<u64>`, `model`, `product`, `usb`, `device`).
+    pub async fn track_devices_long(
+        &self,
+    ) -> AdbResult<impl Stream<Item = AdbResult<Vec<DeviceLong>>>> {
+        let mut conn = self.open_stream().await?;
+        conn.send_cmd_then_check_okay("host:track-devices-l")
+            .await?;
+        Ok(stream! {
+            loop {
+                match conn.read_response_opt().await {
+                    Ok(Some(payload)) => {
+                        yield Ok(common::parse_device_long_list(&payload));
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        yield Err(err);
+                        break;
+                    }
+                }
             }
-            let command = format!("host:disconnect:{}", serial);
-            self.stream.send_cmd_then_check_okay(&command)?;
-            self.stream.read_response()
-        }
+        })
     }
 }

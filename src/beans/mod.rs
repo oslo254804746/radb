@@ -7,7 +7,7 @@ pub(crate) mod net_info;
 
 pub use app_info::AppInfo;
 pub use command::AdbCommand;
-pub use device_info::AdbDeviceInfo;
+pub use device_info::{AdbDeviceInfo, DeviceLong, DeviceShort, DeviceState};
 pub use file_info::{parse_file_info, FileInfo};
-pub use forward_item::ForwardItem;
-pub use net_info::NetworkType;
+pub use forward_item::{ForwardItem, ReverseItem};
+pub use net_info::{NetworkEndpoint, NetworkType};

@@ -46,6 +46,12 @@ jobs:
       - name: Test Tokio async feature set
         run: cargo test --locked --no-default-features --features tokio_async
 
+      - name: Lint all features
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+
+      - name: Test all features
+        run: cargo test --locked --all-features
+
       - name: Verify crate package
         run: cargo package --locked
 

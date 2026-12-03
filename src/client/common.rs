@@ -1,4 +1,4 @@
-use crate::beans::{AppInfo, ForwardItem};
+use crate::beans::{AppInfo, DeviceLong, DeviceShort, DeviceState, ForwardItem, ReverseItem};
 use crate::errors::{AdbError, AdbResult};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use once_cell::sync::Lazy;
@@ -6,12 +6,28 @@ use regex::Regex;
 use std::process::{ExitStatus, Output};
 
 static IP_REGEXES: Lazy<Vec<Regex>> = Lazy::new(|| {
-    vec![
-        Regex::new(r"inet\s+addr:([\d.]+)").unwrap(),
-        Regex::new(r"inet\s+([\d.]+)/\d+").unwrap(),
-        Regex::new(r"inet\s+([\d.]+)\s+netmask").unwrap(),
+    [
+        r"inet\s+addr:([\d.]+)",
+        r"inet\s+([\d.]+)/\d+",
+        r"inet\s+([\d.]+)\s+netmask",
     ]
+    .into_iter()
+    .filter_map(|pattern| Regex::new(pattern).ok())
+    .collect()
 });
+
+static VERSION_NAME_REGEX: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"versionName=(\S+)").ok());
+static VERSION_CODE_REGEX: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"versionCode=(\d+)").ok());
+static SIGNATURE_REGEX: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"PackageSignatures\{[^}]*\[([^]]+)]").ok());
+static FLAGS_REGEX: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"pkgFlags=\[\s*([^]]+)\s*]").ok());
+static FIRST_INSTALL_REGEX: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"firstInstallTime=([\d-]+\s+[:\d]+)").ok());
+static LAST_UPDATE_REGEX: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"lastUpdateTime=([\d-]+\s+[:\d]+)").ok());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceListEntry {
@@ -40,7 +56,7 @@ impl DeviceTextCommand {
             DeviceTextCommand::State => Some("get-state"),
             DeviceTextCommand::SerialNo => Some("get-serialno"),
             DeviceTextCommand::DevPath => Some("get-devpath"),
-            DeviceTextCommand::Features => Some("get-features"),
+            DeviceTextCommand::Features => Some("features"),
             _ => None,
         }
     }
@@ -71,6 +87,14 @@ pub fn build_forward_command(local: &str, remote: &str, norebind: bool) -> Strin
     }
 }
 
+pub fn build_forward_remove_command(local: &str) -> String {
+    format!("killforward:{}", local)
+}
+
+pub fn build_forward_remove_all_command() -> &'static str {
+    "killforward-all"
+}
+
 pub fn build_reverse_command(remote: &str, local: &str, norebind: bool) -> String {
     if norebind {
         format!("reverse:forward:norebind:{};{}", remote, local)
@@ -79,22 +103,35 @@ pub fn build_reverse_command(remote: &str, local: &str, norebind: bool) -> Strin
     }
 }
 
+pub fn build_reverse_list_command() -> &'static str {
+    "reverse:list-forward"
+}
+
+pub fn build_reverse_remove_command(remote: &str) -> String {
+    format!("reverse:killforward:{}", remote)
+}
+
+pub fn build_reverse_remove_all_command() -> &'static str {
+    "reverse:killforward-all"
+}
+
 pub fn build_uninstall_command(package_name: &str) -> [&str; 3] {
     ["pm", "uninstall", package_name]
 }
 
 pub fn build_transport_prefix(
     serial: Option<&str>,
-    transport_id: Option<u8>,
+    transport_id: Option<u64>,
     command: Option<&str>,
 ) -> AdbResult<String> {
+    let serial = serial.filter(|s| !s.is_empty());
     match (serial, transport_id, command) {
         (_, Some(id), Some(command)) => Ok(format!("host-transport-id:{}:{}", id, command)),
         (Some(serial), None, Some(command)) => Ok(format!("host-serial:{}:{}", serial, command)),
-        (_, Some(id), None) => Ok(format!("host-transport-id:{}", id)),
+        (_, Some(id), None) => Ok(format!("host:transport-id:{}", id)),
         (Some(serial), None, None) => Ok(format!("host:transport:{}", serial)),
         (None, None, _) => Err(AdbError::protocol_error(
-            "TransportID and Serial Can Not Been None At Same Time",
+            "TransportID and Serial cannot both be None",
         )),
     }
 }
@@ -103,10 +140,134 @@ pub fn parse_device_list(lines: &str) -> Vec<DeviceListEntry> {
     lines
         .lines()
         .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let serial = parts.next()?.to_string();
-            let state = parts.next().map(str::to_string);
-            Some(DeviceListEntry { serial, state })
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some((serial, state)) = trimmed.split_once('\t') {
+                let serial = serial.trim();
+                if serial.is_empty() {
+                    return None;
+                }
+                let state_str = state.trim();
+                let state = if state_str.is_empty() {
+                    None
+                } else {
+                    Some(state_str.to_string())
+                };
+                Some(DeviceListEntry {
+                    serial: serial.to_string(),
+                    state,
+                })
+            } else {
+                let mut parts = trimmed.split_whitespace();
+                let serial = parts.next()?.to_string();
+                let state = parts.next().map(str::to_string);
+                Some(DeviceListEntry { serial, state })
+            }
+        })
+        .collect()
+}
+
+/// Parse `host:devices` / `host:track-devices` output into typed `DeviceShort` entries.
+pub fn parse_device_short_list(lines: &str) -> Vec<DeviceShort> {
+    lines
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some((serial, state)) = trimmed.split_once('\t') {
+                let serial = serial.trim();
+                if serial.is_empty() {
+                    return None;
+                }
+                Some(DeviceShort::new(serial, DeviceState::parse(state)))
+            } else {
+                let mut parts = trimmed.split_whitespace();
+                let serial = parts.next()?;
+                let rest: Vec<&str> = parts.collect();
+                let state_str = rest.join(" ");
+                Some(DeviceShort::new(serial, DeviceState::parse(&state_str)))
+            }
+        })
+        .collect()
+}
+
+fn is_device_long_metadata_token(token: &str) -> bool {
+    matches!(
+        token.split_once(':'),
+        Some(("usb" | "product" | "model" | "device" | "transport_id", _))
+    )
+}
+
+/// Parse `host:devices-l` / `host:track-devices-l` output into typed `DeviceLong` entries
+/// preserving `DeviceState`, `usb`, `product`, `model`, `device`, and `transport_id: Option<u64>`.
+pub fn parse_device_long_list(lines: &str) -> Vec<DeviceLong> {
+    lines
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let serial = (*tokens.first()?).to_string();
+
+            let mut idx = 1;
+            let mut state_tokens = Vec::new();
+            while idx < tokens.len() && !is_device_long_metadata_token(tokens[idx]) {
+                let token = tokens[idx];
+                state_tokens.push(token);
+                idx += 1;
+                // Standard single-word ADB states end immediately; multi-word states such as
+                // "no permissions (...)" continue until the first metadata key:value token.
+                if state_tokens.len() == 1 && !token.eq_ignore_ascii_case("no") {
+                    break;
+                }
+            }
+
+            let state = DeviceState::parse(&state_tokens.join(" "));
+            let mut usb = None;
+            let mut product = None;
+            let mut model = None;
+            let mut device = None;
+            let mut transport_id = None;
+
+            for token in &tokens[idx..] {
+                if let Some((key, value)) = token.split_once(':') {
+                    match key {
+                        "usb" => usb = Some(value.to_string()),
+                        "product" => product = Some(value.to_string()),
+                        "model" => model = Some(value.to_string()),
+                        "device" => device = Some(value.to_string()),
+                        "transport_id" => match value.parse::<u64>() {
+                            Ok(id) => transport_id = Some(id),
+                            Err(err) => {
+                                log::warn!(
+                                    "Failed to parse transport_id '{}' for device '{}': {}",
+                                    value,
+                                    serial,
+                                    err
+                                );
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+
+            Some(DeviceLong {
+                serial,
+                state,
+                usb,
+                product,
+                model,
+                device,
+                transport_id,
+            })
         })
         .collect()
 }
@@ -149,6 +310,24 @@ pub fn extract_forward_item_from_output(output: &str) -> Vec<ForwardItem> {
                 Some(ForwardItem::new(parts[0], parts[1], parts[2]))
             } else {
                 log::warn!("Invalid forward list line: {}", line);
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn extract_reverse_item_from_output(output: &str) -> Vec<ReverseItem> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                Some(ReverseItem::new(parts[0], parts[1], parts[2]))
+            } else if parts.len() == 2 {
+                Some(ReverseItem::new("", parts[0], parts[1]))
+            } else {
+                log::warn!("Invalid reverse list line: {}", line);
                 None
             }
         })
@@ -209,7 +388,7 @@ pub fn escape_shell_arg(arg: &str) -> String {
 }
 
 pub fn extract_app_version_info(output: &str, app_info: &mut AppInfo) {
-    if let Ok(version_name_regex) = Regex::new(r"versionName=(\S+)") {
+    if let Some(version_name_regex) = VERSION_NAME_REGEX.as_ref() {
         if let Some(cap) = version_name_regex.captures(output) {
             if let Some(version_name) = cap.get(1) {
                 app_info.version_name = Some(version_name.as_str().to_string());
@@ -217,7 +396,7 @@ pub fn extract_app_version_info(output: &str, app_info: &mut AppInfo) {
         }
     }
 
-    if let Ok(version_code_regex) = Regex::new(r"versionCode=(\d+)") {
+    if let Some(version_code_regex) = VERSION_CODE_REGEX.as_ref() {
         if let Some(cap) = version_code_regex.captures(output) {
             if let Some(version_code) = cap.get(1) {
                 if let Ok(code) = version_code.as_str().parse::<u32>() {
@@ -229,7 +408,7 @@ pub fn extract_app_version_info(output: &str, app_info: &mut AppInfo) {
 }
 
 pub fn extract_app_signature(output: &str, app_info: &mut AppInfo) {
-    if let Ok(signature_regex) = Regex::new(r"PackageSignatures\{[^}]*\[([^]]+)]") {
+    if let Some(signature_regex) = SIGNATURE_REGEX.as_ref() {
         if let Some(cap) = signature_regex.captures(output) {
             if let Some(signature) = cap.get(1) {
                 app_info.signature = Some(signature.as_str().to_string());
@@ -239,7 +418,7 @@ pub fn extract_app_signature(output: &str, app_info: &mut AppInfo) {
 }
 
 pub fn extract_app_flags(output: &str, app_info: &mut AppInfo) {
-    if let Ok(flags_regex) = Regex::new(r"pkgFlags=\[\s*([^]]+)\s*]") {
+    if let Some(flags_regex) = FLAGS_REGEX.as_ref() {
         if let Some(cap) = flags_regex.captures(output) {
             if let Some(flags_str) = cap.get(1) {
                 app_info.flags = flags_str
@@ -253,7 +432,7 @@ pub fn extract_app_flags(output: &str, app_info: &mut AppInfo) {
 }
 
 pub fn extract_app_timestamps(output: &str, app_info: &mut AppInfo) {
-    if let Ok(first_install_regex) = Regex::new(r"firstInstallTime=([\d-]+\s+[:\d]+)") {
+    if let Some(first_install_regex) = FIRST_INSTALL_REGEX.as_ref() {
         if let Some(cap) = first_install_regex.captures(output) {
             if let Some(time_str) = cap.get(1) {
                 app_info.first_install_time = parse_android_datetime(time_str.as_str());
@@ -261,7 +440,7 @@ pub fn extract_app_timestamps(output: &str, app_info: &mut AppInfo) {
         }
     }
 
-    if let Ok(last_update_regex) = Regex::new(r"lastUpdateTime=([\d-]+\s+[:\d]+)") {
+    if let Some(last_update_regex) = LAST_UPDATE_REGEX.as_ref() {
         if let Some(cap) = last_update_regex.captures(output) {
             if let Some(time_str) = cap.get(1) {
                 app_info.last_update_time = parse_android_datetime(time_str.as_str());
@@ -283,4 +462,66 @@ fn parse_android_datetime(input: &str) -> Option<DateTime<Utc>> {
     NaiveDateTime::parse_from_str(input, "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Extract the clean PNG byte slice (`\x89PNG\r\n\x1a\n` through the `IEND` chunk)
+/// from raw `exec:screencap -p` output.
+///
+/// Android's `exec:` service merges stdout and stderr onto one socket stream, so
+/// device-side warnings or teardown messages (for example Bionic `FORTIFY:` lines)
+/// can be prepended before the PNG signature or appended after the `IEND` chunk.
+/// When a valid PNG chunk chain (`IHDR` .. `IEND`) is present, leading and trailing
+/// non-PNG bytes are stripped; otherwise `bytes` is returned unchanged.
+pub fn sanitize_png_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
+    let mut search_from = 0;
+    while let Some(rel) = bytes[search_from..]
+        .windows(PNG_SIGNATURE.len())
+        .position(|w| w == PNG_SIGNATURE)
+    {
+        let start = search_from + rel;
+        if let Some(end) = find_valid_png_end(&bytes, start) {
+            if start == 0 {
+                bytes.truncate(end);
+                return bytes;
+            }
+            return bytes[start..end].to_vec();
+        }
+        search_from = start + 1;
+    }
+    bytes
+}
+
+fn find_valid_png_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start.checked_add(PNG_SIGNATURE.len())?;
+    let mut seen_ihdr = false;
+
+    while let Some(header_end) = pos.checked_add(12) {
+        if header_end > bytes.len() {
+            break;
+        }
+        let chunk_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let next_pos = header_end.checked_add(chunk_len)?;
+        if next_pos > bytes.len() {
+            return None;
+        }
+
+        if !seen_ihdr {
+            if chunk_type != b"IHDR" || chunk_len != 13 {
+                return None;
+            }
+            seen_ihdr = true;
+        } else if chunk_type == b"IEND" {
+            if chunk_len != 0 {
+                return None;
+            }
+            return Some(next_pos);
+        }
+
+        pos = next_pos;
+    }
+
+    None
 }

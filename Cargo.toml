@@ -1,6 +1,6 @@
 [package]
 name = "radb"
-version = "0.1.8"
+version = "0.2.0"
 edition = "2021"
 authors = ["OKIAAAA"]
 readme = "README.md"
@@ -12,29 +12,29 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1.0.77"
+async-stream = "0.3.5"
+async-trait = "0.1.81"
 chrono = "0.4.31"
-which = "5.0.0"
-tempfile = "3.2.0"
-image = "0.24.7"
-regex = "1.10.2"
-reqwest = { version = "0.11.23", features = ["blocking"] }
-
-tracing-subscriber = "0.3.18"
+futures-core = "0.3.30"
+futures-util = "0.3.30"
 log = "0.4.20"
-tracing = "0.1.40"
-async-trait = { version = "0.1.81", optional = true }
-tokio = { version = "1.36.0", features = ["full"], optional = true}
-futures-util = { version = "0.3.30", optional = true }
-futures-core = { version = "0.3.30", optional = true }
-async-stream = { version = "0.3.5", optional = true }
 once_cell = "1.21.3"
+regex = "1.10.2"
 thiserror = "2.0.12"
+tokio = { version = "1.36.0", features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
+which = "5.0.0"
 
+image = { version = "0.24.7", optional = true }
+reqwest = { version = "0.11.23", features = ["blocking"], optional = true }
 
 [features]
-default = ["blocking"]
-tokio_async = ["futures-core", "futures-util", "async-stream", "async-trait", "tokio"]
+default = ["tokio_async"]
+tokio_async = []
 blocking = []
+image = ["dep:image"]
+http = ["dep:reqwest"]
 
 [dev-dependencies]
 doc-comment = "0.3.3"
+tempfile = "3.2.0"
+tokio = { version = "1.36.0", features = ["macros", "rt-multi-thread"] }

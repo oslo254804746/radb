@@ -1,77 +1,75 @@
 //! # ADB Utils - Android Debug Bridge Utilities for Rust
 //!
-//! A comprehensive Rust library for interacting with Android devices through ADB (Android Debug Bridge).
-//! This library provides both synchronous and asynchronous interfaces for device management, file operations,
-//! shell command execution, and more.
+//! A production-grade async Rust library for interacting with Android devices through ADB
+//! (Android Debug Bridge), with optional blocking wrappers that unify cleanly under Cargo
+//! feature unification.
 //!
 //! ## Features
 //!
-//! - **Dual API Support**: Both blocking and async/await interfaces
-//! - **Device Management**: Connect, disconnect, and manage multiple devices
-//! - **File Operations**: Push, pull, list, and manipulate files on devices
-//! - **Shell Commands**: Execute shell commands with streaming support
-//! - **Screen Operations**: Screenshots, input simulation, and screen control
-//! - **App Management**: Install, uninstall, start, and stop applications
-//! - **Network Operations**: Port forwarding, reverse forwarding, WiFi control, and network information
-//! - **System Information**: Device properties, Android version, hardware info
-//! - **Logging**: Logcat streaming and filtering
+//! - **Async First-Class Core**: Native Tokio async client storing `SocketAddr` and opening
+//!   a fresh TCP stream per request (eliminating single-stream `EOF` bugs)
+//! - **Additive Blocking API**: Enable `--features blocking` alongside async with zero conflicts
+//! - **Device Hotplug Tracking**: Native `host:track-devices` / `host:track-devices-l` streams,
+//!   full `DeviceState` preservation, and 64-bit `transport_id`
+//! - **Native Sync File Transfer**: Native `sync:SEND` and `sync:RECV` with zero external `adb`
+//!   subprocesses, supporting both local files (`tokio::fs`) and arbitrary `AsyncRead` streams
+//! - **Binary & Framed Execution**: Zero-disk `exec:` raw binary streams and full-duplex
+//!   `shell,v2,raw:` demultiplexing (`stdout`, `stderr`, `stdin`, `exit_code`)
+//! - **Port Forwarding & Endpoints**: Complete `forward` and `reverse` lifecycle plus typed
+//!   `NetworkEndpoint` (`Tcp`, `LocalAbstract`, `LocalFilesystem`)
 //!
 //! ## Quick Start
 //!
-//! ### Blocking API
+//! ### Async API (Default)
+//!
+//! ```rust,no_run
+//! use radb::prelude::*;
+//!
+//! #[tokio::main]
+//! async fn main() -> AdbResult<()> {
+//!     // Connect to ADB server (stores SocketAddr, fresh connection per request)
+//!     let client = AdbClient::connect("127.0.0.1:5037").await?;
+//!
+//!     // Get device list with full DeviceState metadata
+//!     let devices = client.list_devices().await?;
+//!     let device = devices
+//!         .into_iter()
+//!         .next()
+//!         .ok_or_else(|| AdbError::device_not_found("no device connected"))?;
+//!
+//!     // Execute shell,v2 command with separated stdout/stderr/exit_code
+//!     let output = device.shell_v2(["echo", "Hello, ADB!"]).await?;
+//!     println!("Output: {}", output.stdout_string_lossy());
+//!
+//!     // Capture raw PNG screenshot bytes via exec:screencap -p (zero disk I/O)
+//!     let png_bytes = device.screenshot().await?;
+//!     println!("Screenshot size: {} bytes", png_bytes.len());
+//!
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ### Blocking API (Optional `--features blocking`)
 //!
 //! ```rust,no_run
 //! # #[cfg(feature = "blocking")]
 //! # mod blocking_example {
-//! use radb::prelude::*;
+//! use radb::blocking::AdbClient;
+//! use radb::{AdbError, AdbResult};
 //!
 //! fn main() -> AdbResult<()> {
-//!     // Connect to ADB server
-//!     let mut client = AdbClient::connect("127.0.0.1:5037")?;
-//!     
-//!     // Get device list
+//!     let client = AdbClient::connect("127.0.0.1:5037")?;
 //!     let devices = client.list_devices()?;
-//!     let mut device = devices.into_iter().next().unwrap();
-//!     
-//!     // Execute shell command
+//!     let device = devices
+//!         .into_iter()
+//!         .next()
+//!         .ok_or_else(|| AdbError::device_not_found("no device connected"))?;
+//!
 //!     let result = device.shell(["echo", "Hello, ADB!"])?;
 //!     println!("Output: {}", result);
-//!     
-//!     // Take screenshot
-//!     let screenshot = device.screenshot()?;
-//!     println!("Screenshot: {}x{}", screenshot.width(), screenshot.height());
 //!
-//!     Ok(())
-//! }
-//! # }
-//! ```
-//!
-//! ### Async API
-//!
-//! ```rust,no_run
-//! # #[cfg(feature = "tokio_async")]
-//! # mod async_example {
-//! use radb::prelude::*;
-//! use radb::AdbResult;
-//! #[tokio::main]
-//! async fn main() -> AdbResult<()> {
-//!     // Connect to ADB server
-//!     let mut client = AdbClient::connect("127.0.0.1:5037").await?;
-//!     
-//!     // Get device list
-//!     let devices = client.list_devices().await?;
-//!     let mut device = devices.into_iter().next().unwrap();
-//!     
-//!     // Execute shell command
-//!     let result = device.shell(["echo", "Hello, ADB!"]).await?;
-//!     println!("Output: {}", result);
-//!     
-//!     // Stream logcat
-//!     let mut logcat = Box::pin(device.logcat(true, None).await?);
-//!     while let Some(line) = logcat.as_mut().next().await {
-//!         println!("Log: {}", line?);
-//!     }
-//!
+//!     let png_bytes = device.screenshot()?;
+//!     println!("Screenshot size: {} bytes", png_bytes.len());
 //!     Ok(())
 //! }
 //! # }
@@ -79,16 +77,12 @@
 //!
 //! ## Feature Flags
 //!
-//! - `blocking`: Enable blocking/synchronous API (default)
-//! - `tokio_async`: Enable async/await API with Tokio runtime
-//!
-//! `blocking` and `tokio_async` share command construction, response parsing,
-//! and ADB sync frame handling. The runtime-specific layers only handle
-//! connection setup, IO, and `await` adaptation.
+//! - `tokio_async`: Default compatibility feature (async core is always enabled)
+//! - `blocking`: Enable `radb::blocking` synchronous wrappers (compatible with `tokio_async`)
+//! - `image`: Enable `AdbDevice::screenshot_image` returning decoded `image::RgbImage`
+//! - `http`: Enable HTTP/HTTPS APK downloads in `AdbDevice::install`
 //!
 //! ## Error Handling
-//!
-//! The library uses a comprehensive error system with specific error types:
 //!
 //! ```rust,no_run
 //! use radb::prelude::*;
@@ -118,34 +112,34 @@ pub mod protocols;
 pub mod sync_protocol;
 pub mod utils;
 
-// Re-exports for convenience
-pub use client::{AdbClient, AdbDevice};
+// Top-level convenience re-exports
+pub use beans::{
+    AdbCommand, AdbDeviceInfo, AppInfo, DeviceLong, DeviceShort, DeviceState, FileInfo,
+    ForwardItem, NetworkEndpoint, NetworkType, ReverseItem,
+};
+pub use client::{AdbClient, AdbDevice, DEFAULT_ADB_ADDR};
 pub use errors::{AdbError, AdbResult};
+pub use protocols::{ShellV2Event, ShellV2Output, ShellV2Reader, ShellV2Session, ShellV2Writer};
 
 // Prelude module for common imports
 pub mod prelude {
-    //! Common imports for ADB utilities
-    //!
-    //! This module re-exports the most commonly used types and traits.
-    //! Import this module to get started quickly:
+    //! Common imports for ADB utilities.
     //!
     //! ```rust
     //! use radb::prelude::*;
     //! ```
 
-    pub use crate::beans::{AdbCommand, AppInfo, FileInfo, ForwardItem, NetworkType};
-    pub use crate::client::{AdbClient, AdbDevice};
+    pub use crate::beans::{
+        AdbCommand, AppInfo, DeviceLong, DeviceShort, DeviceState, FileInfo, ForwardItem,
+        NetworkEndpoint, NetworkType, ReverseItem,
+    };
+    pub use crate::client::{AdbClient, AdbDevice, DEFAULT_ADB_ADDR};
     pub use crate::errors::{AdbError, AdbResult, AdbResultExt};
-    pub use crate::utils::{get_free_port, start_adb_server};
-
-    // Re-export commonly used external types
-    #[cfg(feature = "tokio_async")]
+    pub use crate::protocols::{
+        ShellV2Event, ShellV2Output, ShellV2Reader, ShellV2Session, ShellV2Writer,
+    };
+    pub use crate::utils::{get_free_port, start_adb_server, start_adb_server_result};
     pub use futures_util::StreamExt;
-
-    #[cfg(feature = "blocking")]
-    pub use std::net::TcpStream;
-
-    #[cfg(feature = "tokio_async")]
     pub use tokio::net::TcpStream;
 }
 
@@ -161,22 +155,18 @@ pub const AUTHORS: &str = env!("CARGO_PKG_AUTHORS");
 pub mod info {
     //! Library metadata and version information
 
-    /// Get library version
     pub fn version() -> &'static str {
         crate::VERSION
     }
 
-    /// Get library description
     pub fn description() -> &'static str {
         crate::DESCRIPTION
     }
 
-    /// Get library authors
     pub fn authors() -> &'static str {
         crate::AUTHORS
     }
 
-    /// Print library information
     pub fn print_info() {
         println!("ADB Utils v{}", version());
         println!("Description: {}", description());
@@ -190,80 +180,69 @@ pub mod util {
 
     pub use crate::utils::*;
 
-    /// Check if ADB server is running
+    /// Check if ADB server is running on default loopback address (`127.0.0.1:5037`).
     pub fn is_adb_server_running() -> bool {
-        use std::net::TcpStream;
-        TcpStream::connect("127.0.0.1:5037").is_ok()
+        crate::utils::is_local_adb_server_reachable()
     }
 
-    /// Start ADB server if not running
+    /// Start ADB server if not running.
     pub fn ensure_adb_server() -> crate::AdbResult<()> {
         if !is_adb_server_running() {
-            start_adb_server();
-            // Wait a bit for server to start
+            start_adb_server_result()?;
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         Ok(())
     }
 
-    /// Get ADB server version (convenience function)
+    /// Get ADB server version (blocking convenience function).
     #[cfg(feature = "blocking")]
     pub fn get_adb_server_version() -> crate::AdbResult<String> {
-        let mut client = crate::AdbClient::connect("127.0.0.1:5037")?;
+        let client = crate::blocking::AdbClient::connect(crate::DEFAULT_ADB_ADDR)?;
         client.server_version()
     }
 
-    /// Get ADB server version (async convenience function)
-    #[cfg(feature = "tokio_async")]
+    /// Get ADB server version (async convenience function).
     pub async fn get_adb_server_version_async() -> crate::AdbResult<String> {
-        let mut client = crate::AdbClient::connect("127.0.0.1:5037").await?;
+        let client = crate::AdbClient::connect(crate::DEFAULT_ADB_ADDR).await?;
         client.server_version().await
     }
 }
 
-// Feature-specific modules
+/// Blocking/synchronous API (enabled via `--features blocking`, fully compatible with async).
+///
+/// Can be enabled alongside the default async core without Cargo feature conflicts.
 #[cfg(feature = "blocking")]
 pub mod blocking {
-    //! Blocking/synchronous API
-    //!
-    //! This module contains the blocking versions of ADB operations.
-    //! Use this when you don't need async/await functionality.
-
-    #[allow(unused_imports)]
-    pub use crate::client::adb_client::blocking_impl::*;
-    #[allow(unused_imports)]
-    pub use crate::client::adb_device::blocking_impl::*;
+    pub use crate::client::blocking::{AdbClient, AdbDevice, LogcatIterator, ShellV2Session};
     pub use crate::protocols::blocking::AdbProtocol;
+    pub use std::net::TcpStream;
 }
 
-#[cfg(feature = "tokio_async")]
+/// Asynchronous API namespace powered by Tokio (always available).
 pub mod r#async {
-    //! Asynchronous API
-    //!
-    //! This module contains the async versions of ADB operations.
-    //! Use this when you need async/await functionality with Tokio.
-
-    #[allow(unused_imports)]
-    pub use crate::client::adb_client::async_impl::*;
-    #[allow(unused_imports)]
-    pub use crate::client::adb_device::async_impl::*;
+    pub use crate::client::{AdbClient, AdbDevice, DEFAULT_ADB_ADDR};
+    pub use crate::protocols::shell_v2::{
+        ShellV2Event, ShellV2Output, ShellV2Reader, ShellV2Session, ShellV2Writer,
+    };
     pub use crate::protocols::tokio_async::AdbProtocol;
+    pub use tokio::net::TcpStream;
 }
 
 // Builder pattern for common operations
 pub mod builder {
-    //! Builder patterns for complex operations
+    //! Builder patterns for client configuration.
 
     use crate::prelude::*;
+    use std::net::ToSocketAddrs;
 
-    /// Builder for ADB client configuration
+    /// Builder for ADB client configuration.
     pub struct AdbClientBuilder {
         addr: Option<String>,
         timeout: Option<std::time::Duration>,
     }
 
     impl AdbClientBuilder {
-        /// Create a new client builder
+        /// Create a new client builder.
         pub fn new() -> Self {
             Self {
                 addr: None,
@@ -271,30 +250,51 @@ pub mod builder {
             }
         }
 
-        /// Set ADB server address
+        /// Set ADB server address (defaults to `127.0.0.1:5037`).
         pub fn addr<S: Into<String>>(mut self, addr: S) -> Self {
             self.addr = Some(addr.into());
             self
         }
 
-        /// Set connection timeout
+        /// Set TCP connection timeout.
         pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
             self.timeout = Some(timeout);
             self
         }
 
-        /// Build the client (blocking version)
-        #[cfg(feature = "blocking")]
+        /// Build an async [`AdbClient`] by resolving the address locally (no probe connect).
         pub fn build(self) -> AdbResult<AdbClient> {
-            let addr = self.addr.unwrap_or_else(|| "127.0.0.1:5037".to_string());
-            AdbClient::connect(addr)
+            let resolved = match self.addr {
+                Some(addr) => addr
+                    .to_socket_addrs()?
+                    .next()
+                    .ok_or_else(|| AdbError::connection_failed("Failed to resolve address"))?,
+                None => DEFAULT_ADB_ADDR,
+            };
+            let mut client = AdbClient::new(resolved);
+            if let Some(timeout) = self.timeout {
+                client = client.with_timeout(timeout);
+            }
+            Ok(client)
         }
 
-        /// Build the client (async version)
-        #[cfg(feature = "tokio_async")]
+        /// Build an async [`AdbClient`] and verify TCP connectivity to the ADB server.
         pub async fn build_async(self) -> AdbResult<AdbClient> {
-            let addr = self.addr.unwrap_or_else(|| "127.0.0.1:5037".to_string());
-            AdbClient::connect(addr).await
+            let addr = self.addr.unwrap_or_else(|| DEFAULT_ADB_ADDR.to_string());
+            match self.timeout {
+                Some(timeout) => AdbClient::connect_with_timeout(addr, timeout).await,
+                None => AdbClient::connect(addr).await,
+            }
+        }
+
+        /// Build a blocking [`crate::blocking::AdbClient`] and verify TCP connectivity.
+        #[cfg(feature = "blocking")]
+        pub fn build_blocking(self) -> AdbResult<crate::blocking::AdbClient> {
+            let addr = self.addr.unwrap_or_else(|| DEFAULT_ADB_ADDR.to_string());
+            match self.timeout {
+                Some(timeout) => crate::blocking::AdbClient::connect_with_timeout(addr, timeout),
+                None => crate::blocking::AdbClient::connect(addr),
+            }
         }
     }
 
@@ -305,33 +305,26 @@ pub mod builder {
     }
 }
 
-// Testing utilities (only available in tests)
+// Testing utilities (only available in unit tests)
 #[cfg(test)]
 pub mod test_utils {
     //! Testing utilities for ADB operations
 
-    use std::fmt::Debug;
-
     use crate::prelude::*;
 
-    /// Setup test environment
     pub fn setup_test_env() {
-        crate::utils::start_adb_server();
+        let _ = crate::utils::start_adb_server_result();
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
-    /// Get test device (if available)
     #[cfg(feature = "blocking")]
-    pub fn get_test_device() -> Option<AdbDevice<impl std::net::ToSocketAddrs + Clone + Debug>> {
-        let mut client = AdbClient::connect("127.0.0.1:5037").ok()?;
+    pub fn get_test_device() -> Option<crate::blocking::AdbDevice> {
+        let client = crate::blocking::AdbClient::connect(DEFAULT_ADB_ADDR).ok()?;
         client.list_devices().ok()?.into_iter().next()
     }
 
-    /// Get test device (async version)
-    #[cfg(feature = "tokio_async")]
-    pub async fn get_test_device_async(
-    ) -> Option<AdbDevice<impl tokio::net::ToSocketAddrs + Clone + Debug>> {
-        let mut client = AdbClient::connect("127.0.0.1:5037").await.ok()?;
+    pub async fn get_test_device_async() -> Option<AdbDevice> {
+        let client = AdbClient::connect(DEFAULT_ADB_ADDR).await.ok()?;
         client.list_devices().await.ok()?.into_iter().next()
     }
 }
@@ -357,9 +350,6 @@ macro_rules! adb_expect_device {
 
 pub use anyhow;
 pub use log;
-
-// Conditional exports based on features
-#[cfg(feature = "tokio_async")]
 pub use tokio;
 
 #[cfg(feature = "blocking")]
@@ -369,14 +359,7 @@ pub use std::net;
 #[cfg(doctest)]
 doc_comment::doctest!("../README.md");
 
-// Feature compatibility checks
-#[cfg(all(feature = "blocking", feature = "tokio_async"))]
-compile_error!("Cannot use both 'blocking' and 'tokio_async' features simultaneously");
-
-#[cfg(not(any(feature = "blocking", feature = "tokio_async")))]
-compile_error!("Must enable either 'blocking' or 'tokio_async' feature");
-
-// Platform-specific optimizations
+// Platform-specific checks
 #[cfg(target_os = "android")]
 compile_error!("This library is not intended to run on Android devices");
 
