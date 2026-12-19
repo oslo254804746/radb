@@ -12,6 +12,7 @@ use crate::client::common::{
     extract_reverse_item_from_output, DeviceTextCommand,
 };
 use crate::errors::{AdbError, AdbResult};
+use crate::progress::{ProgressCallback, TransferProgress};
 use crate::protocols::blocking::AdbProtocol;
 use crate::protocols::shell_v2::{BlockingShellV2Session, ShellV2Output};
 use crate::sync_protocol::{self, RecvFrame};
@@ -574,21 +575,47 @@ where
         Ok(())
     }
 
+    /// Like [`Self::push`], reporting byte progress (total = local file
+    /// size). The callback returning `false` cancels the transfer.
+    pub fn push_with_progress(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        progress: ProgressCallback<'_>,
+    ) -> AdbResult<usize> {
+        self.push_with_mode_and_progress(
+            local,
+            remote,
+            sync_protocol::DEFAULT_PUSH_MODE,
+            Some(progress),
+        )
+    }
+
     pub fn push_with_mode(
         &self,
         local: impl AsRef<Path>,
         remote: &str,
         mode: u32,
     ) -> AdbResult<usize> {
+        self.push_with_mode_and_progress(local, remote, mode, None)
+    }
+
+    fn push_with_mode_and_progress(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        mode: u32,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
         let local_path = local.as_ref();
         let mut file = File::open(local_path)?;
-        let mtime = file
-            .metadata()
-            .ok()
+        let metadata = file.metadata().ok();
+        let total = metadata.as_ref().map(|meta| meta.len());
+        let mtime = metadata
             .and_then(|meta| meta.modified().ok())
             .map(sync_protocol::system_time_to_u32)
             .unwrap_or_else(sync_protocol::current_unix_timestamp_u32);
-        let written = self.push_reader_with_mtime(&mut file, remote, mode, mtime)?;
+        let written = self.push_reader_inner(&mut file, remote, mode, mtime, total, progress)?;
         debug!(
             "sync SEND {:?} -> {} ({} bytes, mode {:o})",
             local_path,
@@ -606,23 +633,99 @@ where
 
     pub fn push_reader_with_mtime<R: Read>(
         &self,
-        mut reader: R,
+        reader: R,
         remote: &str,
         mode: u32,
         mtime: u32,
     ) -> AdbResult<usize> {
+        self.push_reader_inner(reader, remote, mode, mtime, None, None)
+    }
+
+    /// Like [`Self::push_reader`], reporting byte progress. Pass the
+    /// expected byte count as `total` when known; the callback returning
+    /// `false` cancels the transfer.
+    pub fn push_reader_with_progress<R: Read>(
+        &self,
+        reader: R,
+        remote: &str,
+        mode: u32,
+        total: Option<u64>,
+        progress: ProgressCallback<'_>,
+    ) -> AdbResult<usize> {
+        let mtime = sync_protocol::current_unix_timestamp_u32();
+        self.push_reader_inner(reader, remote, mode, mtime, total, Some(progress))
+    }
+
+    fn push_reader_inner<R: Read>(
+        &self,
+        mut reader: R,
+        remote: &str,
+        mode: u32,
+        mtime: u32,
+        total: Option<u64>,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
         let mut conn = self.open_transport(None)?;
         conn.send_cmd_then_check_okay("sync:")?;
-        sync_protocol::write_send_stream_blocking(&mut conn, &mut reader, remote, mode, mtime)
+        sync_protocol::write_send_stream_blocking_with_progress(
+            &mut conn,
+            &mut reader,
+            remote,
+            mode,
+            mtime,
+            total,
+            progress,
+        )
     }
 
     pub fn pull(&self, src: &str, dest: impl AsRef<Path>) -> AdbResult<usize> {
+        self.pull_inner(src, dest, None)
+    }
+
+    /// Like [`Self::pull`], reporting byte progress. The total comes from a
+    /// `sync:STAT` lookup before the transfer (`None` if that fails); the
+    /// callback returning `false` cancels, leaving the partial file.
+    pub fn pull_with_progress(
+        &self,
+        src: &str,
+        dest: impl AsRef<Path>,
+        progress: ProgressCallback<'_>,
+    ) -> AdbResult<usize> {
+        self.pull_inner(src, dest, Some(progress))
+    }
+
+    fn pull_inner(
+        &self,
+        src: &str,
+        dest: impl AsRef<Path>,
+        mut progress: Option<ProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
+        let total = match &progress {
+            Some(_) => self
+                .stat(src)
+                .ok()
+                .filter(|info| info.mode != 0)
+                .map(|info| info.size as u64),
+            None => None,
+        };
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(0, total)) {
+                return Err(AdbError::Cancelled { transferred: 0 });
+            }
+        }
         let mut size = 0;
         let mut file = File::create(dest.as_ref())?;
         for content in self.iter_content(src)? {
             let chunk = content?;
             file.write_all(&chunk)?;
             size += chunk.len();
+            if let Some(callback) = progress.as_deref_mut() {
+                if !callback(TransferProgress::new(size as u64, total)) {
+                    return Err(AdbError::Cancelled {
+                        transferred: size as u64,
+                    });
+                }
+            }
         }
         file.flush()?;
         Ok(size)

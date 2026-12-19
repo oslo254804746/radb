@@ -75,6 +75,10 @@ pub enum AdbError {
     #[error("Unsupported operation: {message}")]
     Unsupported { message: String },
 
+    /// 傳輸被 progress callback 取消
+    #[error("Transfer cancelled after {transferred} bytes")]
+    Cancelled { transferred: u64 },
+
     /// 其他未分类错误
     #[error("Unknown error: {message}")]
     Unknown { message: String },
@@ -223,6 +227,7 @@ impl AdbError {
             AdbError::SystemTime(_) => "SYSTEM_TIME_ERROR",
             AdbError::Anyhow(_) => "ANYHOW_ERROR",
             AdbError::Unsupported { .. } => "UNSUPPORTED",
+            AdbError::Cancelled { .. } => "CANCELLED",
             AdbError::Unknown { .. } => "UNKNOWN_ERROR",
         }
     }

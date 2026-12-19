@@ -1,4 +1,5 @@
 use crate::errors::{AdbError, AdbResult};
+use crate::progress::{ProgressCallback, TransferProgress};
 use futures_util::future::poll_fn;
 use std::io::{ErrorKind, Read, Write};
 use std::pin::Pin;
@@ -395,6 +396,25 @@ where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
     R: AsyncRead + Unpin + ?Sized,
 {
+    write_send_stream_with_progress(stream, reader, remote_path, mode, mtime, None, None).await
+}
+
+/// Like [`write_send_stream`], reporting byte progress after each `DATA`
+/// chunk. `total` is the expected byte count when known; the callback
+/// returning `false` cancels the transfer with [`AdbError::Cancelled`].
+pub async fn write_send_stream_with_progress<S, R>(
+    stream: &mut S,
+    reader: &mut R,
+    remote_path: &str,
+    mode: u32,
+    mtime: u32,
+    total: Option<u64>,
+    mut progress: Option<ProgressCallback<'_>>,
+) -> AdbResult<usize>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    R: AsyncRead + Unpin + ?Sized,
+{
     let send_req = encode_send_request(remote_path, mode)?;
     if let Err(err) = stream.write_all(&send_req).await {
         return Err(resolve_early_send_write_error(stream, remote_path, err).await);
@@ -402,6 +422,11 @@ where
 
     let mut buf = vec![0_u8; SYNC_DATA_MAX];
     let mut total_bytes: usize = 0;
+    if let Some(callback) = progress.as_deref_mut() {
+        if !callback(TransferProgress::new(0, total)) {
+            return Err(AdbError::Cancelled { transferred: 0 });
+        }
+    }
 
     loop {
         let mut filled = 0;
@@ -438,6 +463,13 @@ where
             }
         }
         total_bytes += filled;
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(total_bytes as u64, total)) {
+                return Err(AdbError::Cancelled {
+                    transferred: total_bytes as u64,
+                });
+            }
+        }
     }
 
     let done = encode_done_frame(mtime);
@@ -471,6 +503,25 @@ where
     S: Read + Write + ?Sized,
     R: Read + ?Sized,
 {
+    write_send_stream_blocking_with_progress(stream, reader, remote_path, mode, mtime, None, None)
+}
+
+/// Like [`write_send_stream_blocking`], reporting byte progress after each
+/// `DATA` chunk. The callback returning `false` cancels the transfer with
+/// [`AdbError::Cancelled`].
+pub fn write_send_stream_blocking_with_progress<S, R>(
+    stream: &mut S,
+    reader: &mut R,
+    remote_path: &str,
+    mode: u32,
+    mtime: u32,
+    total: Option<u64>,
+    mut progress: Option<ProgressCallback<'_>>,
+) -> AdbResult<usize>
+where
+    S: Read + Write + ?Sized,
+    R: Read + ?Sized,
+{
     let send_req = encode_send_request(remote_path, mode)?;
     if let Err(err) = stream.write_all(&send_req) {
         return Err(resolve_early_send_write_error_blocking(
@@ -482,6 +533,11 @@ where
 
     let mut buf = vec![0_u8; SYNC_DATA_MAX];
     let mut total_bytes: usize = 0;
+    if let Some(callback) = progress.as_deref_mut() {
+        if !callback(TransferProgress::new(0, total)) {
+            return Err(AdbError::Cancelled { transferred: 0 });
+        }
+    }
 
     loop {
         let mut filled = 0;
@@ -512,6 +568,13 @@ where
             ));
         }
         total_bytes += filled;
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(total_bytes as u64, total)) {
+                return Err(AdbError::Cancelled {
+                    transferred: total_bytes as u64,
+                });
+            }
+        }
     }
 
     let done = encode_done_frame(mtime);
@@ -633,5 +696,88 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AdbError::ProtocolError { .. }));
         assert!(err.to_string().contains("Read-only file system"));
+    }
+
+    struct OkayReplyStream {
+        written: Vec<u8>,
+        reply: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for OkayReplyStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.reply, buf)
+        }
+    }
+
+    impl Write for OkayReplyStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocking_send_reports_progress_per_chunk() {
+        let payload_len = SYNC_DATA_MAX * 2 + 10;
+        let mut stream = OkayReplyStream {
+            written: Vec::new(),
+            reply: std::io::Cursor::new(b"OKAY\0\0\0\0".to_vec()),
+        };
+        let mut reader = std::io::Cursor::new(vec![0xbb_u8; payload_len]);
+        let mut seen: Vec<TransferProgress> = Vec::new();
+        let written = write_send_stream_blocking_with_progress(
+            &mut stream,
+            &mut reader,
+            "/data/local/tmp/progress.bin",
+            0o644,
+            1_700_000_000,
+            Some(payload_len as u64),
+            Some(&mut |progress| {
+                seen.push(progress);
+                true
+            }),
+        )
+        .unwrap();
+        assert_eq!(written, payload_len);
+        let transferred: Vec<u64> = seen.iter().map(|p| p.transferred).collect();
+        assert_eq!(
+            transferred,
+            vec![
+                0,
+                SYNC_DATA_MAX as u64,
+                (SYNC_DATA_MAX * 2) as u64,
+                payload_len as u64
+            ]
+        );
+        assert_eq!(seen.last().unwrap().percent(), Some(100.0));
+    }
+
+    #[test]
+    fn blocking_send_progress_callback_can_cancel() {
+        let mut stream = OkayReplyStream {
+            written: Vec::new(),
+            reply: std::io::Cursor::new(b"OKAY\0\0\0\0".to_vec()),
+        };
+        let mut reader = std::io::Cursor::new(vec![0xcc_u8; SYNC_DATA_MAX * 3]);
+        let err = write_send_stream_blocking_with_progress(
+            &mut stream,
+            &mut reader,
+            "/data/local/tmp/cancel.bin",
+            0o644,
+            1_700_000_000,
+            None,
+            Some(&mut |progress| progress.transferred == 0),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AdbError::Cancelled {
+                transferred
+            } if transferred == SYNC_DATA_MAX as u64
+        ));
     }
 }
