@@ -30,6 +30,17 @@ pub type ShellV2Session = BlockingShellV2Session;
 
 /// Synchronous ADB server client that stores [`SocketAddr`] and establishes a
 /// fresh TCP connection per request.
+/// Bound every blocking read/write so a stuck ADB transfer fails with a
+/// timeout instead of hanging forever while holding the local file open
+/// (observed: queue showed no progress and the source file stayed locked
+/// until the process was killed). 30s per chunk is generous for USB/Wi-Fi.
+fn apply_io_timeouts(stream: &TcpStream) {
+    let timeout = Some(Duration::from_secs(30));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let _ = stream.set_nodelay(true);
+}
+
 #[derive(Debug, Clone)]
 pub struct AdbClient {
     addr: SocketAddr,
@@ -99,11 +110,13 @@ impl AdbClient {
     }
 
     fn open_stream(&self) -> AdbResult<TcpStream> {
-        if let Some(timeout) = self.connect_timeout {
-            Ok(TcpStream::connect_timeout(&self.addr, timeout)?)
+        let stream = if let Some(timeout) = self.connect_timeout {
+            TcpStream::connect_timeout(&self.addr, timeout)?
         } else {
-            Ok(TcpStream::connect(self.addr)?)
-        }
+            TcpStream::connect(self.addr)?
+        };
+        apply_io_timeouts(&stream);
+        Ok(stream)
     }
 
     pub fn device<S: Into<String>>(&self, serial: S) -> AdbDevice {
@@ -335,7 +348,10 @@ where
             let mut last_err = None;
             for sock_addr in self.addr.to_socket_addrs()? {
                 match TcpStream::connect_timeout(&sock_addr, timeout) {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => {
+                        apply_io_timeouts(&stream);
+                        return Ok(stream);
+                    }
                     Err(err) => last_err = Some(err),
                 }
             }
@@ -343,7 +359,9 @@ where
                 AdbError::connection_failed("Failed to resolve ADB server address")
             }))
         } else {
-            Ok(TcpStream::connect(&self.addr)?)
+            let stream = TcpStream::connect(&self.addr)?;
+            apply_io_timeouts(&stream);
+            Ok(stream)
         }
     }
 
