@@ -120,7 +120,7 @@ pub use beans::{
 };
 pub use client::{AdbClient, AdbDevice, DEFAULT_ADB_ADDR};
 pub use errors::{AdbError, AdbResult};
-pub use progress::{ProgressCallback, TransferProgress};
+pub use progress::{LocalProgressCallback, ProgressCallback, TransferProgress};
 pub use protocols::{ShellV2Event, ShellV2Output, ShellV2Reader, ShellV2Session, ShellV2Writer};
 
 // Prelude module for common imports
@@ -137,7 +137,7 @@ pub mod prelude {
     };
     pub use crate::client::{AdbClient, AdbDevice, DEFAULT_ADB_ADDR};
     pub use crate::errors::{AdbError, AdbResult, AdbResultExt};
-    pub use crate::progress::{ProgressCallback, TransferProgress};
+    pub use crate::progress::{LocalProgressCallback, ProgressCallback, TransferProgress};
     pub use crate::protocols::{
         ShellV2Event, ShellV2Output, ShellV2Reader, ShellV2Session, ShellV2Writer,
     };

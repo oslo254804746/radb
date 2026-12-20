@@ -75,7 +75,7 @@ pub enum AdbError {
     #[error("Unsupported operation: {message}")]
     Unsupported { message: String },
 
-    /// 傳輸被 progress callback 取消
+    /// 传输被 progress callback 取消
     #[error("Transfer cancelled after {transferred} bytes")]
     Cancelled { transferred: u64 },
 
@@ -177,6 +177,11 @@ impl AdbError {
         AdbError::Unsupported {
             message: message.into(),
         }
+    }
+
+    /// 创建传输取消错误
+    pub fn cancelled(transferred: u64) -> Self {
+        AdbError::Cancelled { transferred }
     }
 
     /// 创建未知错误
@@ -362,5 +367,20 @@ mod tests {
         let anyhow_err = anyhow::anyhow!("Some error");
         let adb_err: AdbError = anyhow_err.into();
         assert!(matches!(adb_err, AdbError::Anyhow(_)));
+    }
+
+    #[test]
+    fn test_cancelled_error() {
+        let err = AdbError::cancelled(65_536);
+        assert_eq!(err.error_code(), "CANCELLED");
+        assert!(!err.is_retryable());
+        assert!(!err.is_fatal());
+        assert_eq!(err.to_string(), "Transfer cancelled after 65536 bytes");
+        assert!(matches!(
+            err,
+            AdbError::Cancelled {
+                transferred: 65_536
+            }
+        ));
     }
 }

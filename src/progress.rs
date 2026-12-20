@@ -42,8 +42,19 @@ impl TransferProgress {
 }
 
 /// Progress callback invoked after each transferred chunk (and once at the
-/// start with `transferred == 0`). Return `false` to cancel the transfer.
+/// start with `transferred == 0`, before any `SEND` frame is written or
+/// destination file is created). Return `false` to cancel the transfer.
+///
+/// This `Send` variant is used by the async API. Public methods accept any
+/// `impl FnMut(TransferProgress) -> bool + Send` (including `&mut` closures)
+/// and erase it to this type internally.
 pub type ProgressCallback<'a> = &'a mut (dyn FnMut(TransferProgress) -> bool + Send);
+
+/// Blocking-API counterpart of [`ProgressCallback`] without a `Send` bound,
+/// so blocking callers can capture non-`Send` state (e.g. `Rc`) in the
+/// closure. Public blocking methods accept any
+/// `impl FnMut(TransferProgress) -> bool` and erase it to this type.
+pub type LocalProgressCallback<'a> = &'a mut dyn FnMut(TransferProgress) -> bool;
 
 #[cfg(test)]
 mod tests {
