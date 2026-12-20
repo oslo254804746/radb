@@ -25,6 +25,7 @@ pub const DEFAULT_ADB_ADDR: SocketAddr =
 pub struct AdbClient {
     addr: SocketAddr,
     connect_timeout: Option<Duration>,
+    transfer_io_timeout: Option<Duration>,
 }
 
 impl Default for AdbClient {
@@ -39,6 +40,7 @@ impl AdbClient {
         Self {
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -57,6 +59,18 @@ impl AdbClient {
     /// Return the configured connection timeout, if any.
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    /// Opt-in idle timeout applied only to sync push/pull operations of
+    /// devices created from this client (default `None` = no timeout).
+    /// See `AdbDevice::with_transfer_io_timeout`.
+    pub fn with_transfer_io_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.transfer_io_timeout = timeout;
+        self
+    }
+
+    pub fn transfer_io_timeout(&self) -> Option<Duration> {
+        self.transfer_io_timeout
     }
 
     /// Resolve an address into a `SocketAddr` without opening a probe TCP connection.
@@ -111,6 +125,7 @@ impl AdbClient {
     pub fn device<S: Into<String>>(&self, serial: S) -> AdbDevice {
         let mut device = AdbDevice::new(serial, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
@@ -118,6 +133,7 @@ impl AdbClient {
     pub fn device_by_transport_id(&self, transport_id: u64) -> AdbDevice {
         let mut device = AdbDevice::with_transport_id(transport_id, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
@@ -125,6 +141,7 @@ impl AdbClient {
     pub fn device_from_short(&self, info: &DeviceShort) -> AdbDevice {
         let mut device = AdbDevice::from_device_short(info, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
@@ -132,6 +149,7 @@ impl AdbClient {
     pub fn device_from_long(&self, info: &DeviceLong) -> AdbDevice {
         let mut device = AdbDevice::from_device_long(info, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 

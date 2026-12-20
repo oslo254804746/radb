@@ -36,6 +36,7 @@ struct MockState {
     fail_push_for: HashMap<String, String>,
     fail_push_early_for: HashMap<String, String>,
     sync_stat_entries: HashMap<String, (u32, u32, u32)>,
+    sync_recv_payload: Option<Vec<u8>>,
     forward_double_okay_port: bool,
     reverse_double_okay: bool,
     reverse_single_okay_list: bool,
@@ -561,10 +562,19 @@ async fn handle_sync_service(
     }
 
     if &cmd_id == b"RECV" {
-        let data = b"pulled-binary\x00\n\xffpayload";
-        stream.write_all(b"DATA").await?;
-        stream.write_all(&(data.len() as u32).to_le_bytes()).await?;
-        stream.write_all(data).await?;
+        let data = state
+            .lock()
+            .unwrap()
+            .sync_recv_payload
+            .clone()
+            .unwrap_or_else(|| b"pulled-binary\x00\n\xffpayload".to_vec());
+        for chunk in data.chunks(SYNC_DATA_MAX) {
+            stream.write_all(b"DATA").await?;
+            stream
+                .write_all(&(chunk.len() as u32).to_le_bytes())
+                .await?;
+            stream.write_all(chunk).await?;
+        }
         stream.write_all(b"DONE").await?;
         stream.write_all(&0_u32.to_le_bytes()).await?;
         stream.flush().await?;
@@ -1682,4 +1692,232 @@ async fn real_adbd_framing_forward_double_okay_reverse_single_okay_list_and_sync
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn async_push_pull_with_progress_and_cancel_semantics() {
+    let payload: Vec<u8> = (0..150_000_usize).map(|i| (i % 251) as u8).collect();
+    let mut stat_entries = HashMap::new();
+    stat_entries.insert(
+        "/data/local/tmp/big.bin".to_string(),
+        (0o100_644, payload.len() as u32, 1_700_000_000),
+    );
+    stat_entries.insert(
+        "/data/local/tmp/link.bin".to_string(),
+        (0o120_777, 18, 1_700_000_000),
+    );
+    let server = MockAdbServer::start(MockState {
+        sync_stat_entries: stat_entries,
+        sync_recv_payload: Some(payload.clone()),
+        ..Default::default()
+    })
+    .await;
+    let device = AdbDevice::new("SER-PROG", server.addr);
+    let dir = tempfile::tempdir().unwrap();
+
+    // push_with_progress: per-chunk progress, total from local file size.
+    let local = dir.path().join("big.bin");
+    tokio::fs::write(&local, &payload).await.unwrap();
+    let mut seen = Vec::new();
+    let written = device
+        .push_with_progress(&local, "/data/local/tmp/big.bin", |p| {
+            seen.push(p);
+            true
+        })
+        .await
+        .unwrap();
+    assert_eq!(written, payload.len());
+    assert_eq!(seen.first().unwrap().transferred, 0);
+    assert_eq!(seen.last().unwrap().transferred, payload.len() as u64);
+    assert_eq!(seen.last().unwrap().total, Some(payload.len() as u64));
+    assert_eq!(seen.last().unwrap().percent(), Some(100.0));
+
+    // push cancel at 0: no SEND frame reaches the mock, nothing recorded.
+    let pushes_before = server.state.lock().unwrap().pushes.len();
+    let err = device
+        .push_with_progress(&local, "/data/local/tmp/never.bin", |_p| false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdbError::Cancelled { transferred: 0 }));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(server.state.lock().unwrap().pushes.len(), pushes_before);
+
+    // pull_with_progress: total from STAT (regular file).
+    let dest = dir.path().join("pulled.bin");
+    let mut seen = Vec::new();
+    let pulled = device
+        .pull_with_progress("/data/local/tmp/big.bin", &dest, |p| {
+            seen.push(p);
+            true
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulled, payload.len());
+    assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload);
+    assert!(seen.iter().all(|p| p.total == Some(payload.len() as u64)));
+    assert_eq!(seen.last().unwrap().percent(), Some(100.0));
+
+    // pull of a symlink: STAT size is the link target length, total None.
+    let dest = dir.path().join("link.bin");
+    let mut seen = Vec::new();
+    device
+        .pull_with_progress("/data/local/tmp/link.bin", &dest, |p| {
+            seen.push(p);
+            true
+        })
+        .await
+        .unwrap();
+    assert!(seen.iter().all(|p| p.total.is_none()));
+
+    // pull with no STAT entry (mode 0): total None.
+    let dest = dir.path().join("missing-stat.bin");
+    let mut seen = Vec::new();
+    device
+        .pull_with_progress("/data/local/tmp/unknown.bin", &dest, |p| {
+            seen.push(p);
+            true
+        })
+        .await
+        .unwrap();
+    assert!(seen.iter().all(|p| p.total.is_none()));
+
+    // pull cancel at 0: no local file created.
+    let dest = dir.path().join("never-pulled.bin");
+    let err = device
+        .pull_with_progress("/data/local/tmp/big.bin", &dest, |_p| false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdbError::Cancelled { transferred: 0 }));
+    assert!(!dest.exists());
+
+    // pull mid-transfer cancel: partial file left, transferred reported.
+    let dest = dir.path().join("partial.bin");
+    let err = device
+        .pull_with_progress("/data/local/tmp/big.bin", &dest, |p| p.transferred == 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AdbError::Cancelled { transferred } if transferred == SYNC_DATA_MAX as u64
+    ));
+    assert_eq!(
+        tokio::fs::metadata(&dest).await.unwrap().len(),
+        SYNC_DATA_MAX as u64
+    );
+}
+
+#[cfg(feature = "blocking")]
+#[tokio::test]
+async fn blocking_push_pull_with_progress_and_cancel_semantics() {
+    let payload: Vec<u8> = (0..150_000_usize).map(|i| (i % 251) as u8).collect();
+    let mut stat_entries = HashMap::new();
+    stat_entries.insert(
+        "/data/local/tmp/big.bin".to_string(),
+        (0o100_644, payload.len() as u32, 1_700_000_000),
+    );
+    stat_entries.insert(
+        "/data/local/tmp/link.bin".to_string(),
+        (0o120_777, 18, 1_700_000_000),
+    );
+    let server = MockAdbServer::start(MockState {
+        sync_stat_entries: stat_entries,
+        sync_recv_payload: Some(payload.clone()),
+        ..Default::default()
+    })
+    .await;
+    let addr = server.addr;
+    let payload_clone = payload.clone();
+    tokio::task::spawn_blocking(move || {
+        let device = radb::blocking::AdbDevice::new("SER-PROG", addr);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("big.bin");
+        std::fs::write(&local, &payload_clone).unwrap();
+
+        // push_with_progress (also proves non-Send captures compile:
+        // Rc is not Send, blocking callbacks must accept it).
+        let counter = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+        let counter_clone = std::rc::Rc::clone(&counter);
+        let written = device
+            .push_with_progress(&local, "/data/local/tmp/big.bin", move |p| {
+                counter_clone.set(p.transferred);
+                true
+            })
+            .unwrap();
+        assert_eq!(written, payload_clone.len());
+        assert_eq!(counter.get(), payload_clone.len() as u64);
+
+        // push cancel at 0.
+        let err = device
+            .push_with_progress(&local, "/data/local/tmp/never.bin", |_p| false)
+            .unwrap_err();
+        assert!(matches!(err, AdbError::Cancelled { transferred: 0 }));
+
+        // pull_with_progress: STAT total for regular file.
+        let dest = dir.path().join("pulled.bin");
+        let mut seen = Vec::new();
+        let pulled = device
+            .pull_with_progress("/data/local/tmp/big.bin", &dest, |p| {
+                seen.push(p);
+                true
+            })
+            .unwrap();
+        assert_eq!(pulled, payload_clone.len());
+        assert_eq!(std::fs::read(&dest).unwrap(), payload_clone);
+        assert!(seen
+            .iter()
+            .all(|p| p.total == Some(payload_clone.len() as u64)));
+        assert_eq!(seen.last().unwrap().percent(), Some(100.0));
+
+        // symlink STAT: total None.
+        let dest = dir.path().join("link.bin");
+        let mut seen = Vec::new();
+        device
+            .pull_with_progress("/data/local/tmp/link.bin", &dest, |p| {
+                seen.push(p);
+                true
+            })
+            .unwrap();
+        assert!(seen.iter().all(|p| p.total.is_none()));
+
+        // missing STAT entry: total None.
+        let dest = dir.path().join("missing-stat.bin");
+        let mut seen = Vec::new();
+        device
+            .pull_with_progress("/data/local/tmp/unknown.bin", &dest, |p| {
+                seen.push(p);
+                true
+            })
+            .unwrap();
+        assert!(seen.iter().all(|p| p.total.is_none()));
+
+        // cancel at 0: no local file.
+        let dest = dir.path().join("never-pulled.bin");
+        let err = device
+            .pull_with_progress("/data/local/tmp/big.bin", &dest, |_p| false)
+            .unwrap_err();
+        assert!(matches!(err, AdbError::Cancelled { transferred: 0 }));
+        assert!(!dest.exists());
+
+        // mid-transfer cancel: partial file, transferred reported.
+        let dest = dir.path().join("partial.bin");
+        let err = device
+            .pull_with_progress("/data/local/tmp/big.bin", &dest, |p| p.transferred == 0)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AdbError::Cancelled { transferred } if transferred == SYNC_DATA_MAX as u64
+        ));
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().len(),
+            SYNC_DATA_MAX as u64
+        );
+    })
+    .await
+    .unwrap();
+
+    // Only the successful push was recorded; cancel-at-0 sent no SEND.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let pushes = server.state.lock().unwrap().pushes.clone();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].payload, payload);
 }

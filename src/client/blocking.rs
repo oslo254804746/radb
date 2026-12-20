@@ -12,6 +12,7 @@ use crate::client::common::{
     extract_reverse_item_from_output, DeviceTextCommand,
 };
 use crate::errors::{AdbError, AdbResult};
+use crate::progress::{LocalProgressCallback, TransferProgress};
 use crate::protocols::blocking::AdbProtocol;
 use crate::protocols::shell_v2::{BlockingShellV2Session, ShellV2Output};
 use crate::sync_protocol::{self, RecvFrame};
@@ -27,12 +28,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type ShellV2Session = BlockingShellV2Session;
 
+/// Enable `TCP_NODELAY` on a fresh ADB connection. Deliberately does NOT
+/// set socket read/write timeouts: long-lived streams (shell_v2, logcat,
+/// shell/exec streams, forwarded connections) and slow commands
+/// (`pm install` of a large APK can stay silent for over 30s) rely on a
+/// no-idle-timeout contract. Transfer stalls are bounded only opt-in via
+/// `transfer_io_timeout`, scoped to sync push/pull connections.
+fn set_nodelay(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
+
 /// Synchronous ADB server client that stores [`SocketAddr`] and establishes a
 /// fresh TCP connection per request.
+
 #[derive(Debug, Clone)]
 pub struct AdbClient {
     addr: SocketAddr,
     connect_timeout: Option<Duration>,
+    transfer_io_timeout: Option<Duration>,
 }
 
 impl Default for AdbClient {
@@ -47,6 +60,7 @@ impl AdbClient {
         Self {
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -61,6 +75,18 @@ impl AdbClient {
 
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    /// Opt-in idle timeout applied only to sync push/pull connections of
+    /// devices created from this client (default `None` = no timeout).
+    /// See [`AdbDevice::with_transfer_io_timeout`].
+    pub fn with_transfer_io_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.transfer_io_timeout = timeout;
+        self
+    }
+
+    pub fn transfer_io_timeout(&self) -> Option<Duration> {
+        self.transfer_io_timeout
     }
 
     /// Resolve `addr` into a `SocketAddr` without opening a probe TCP connection.
@@ -98,34 +124,40 @@ impl AdbClient {
     }
 
     fn open_stream(&self) -> AdbResult<TcpStream> {
-        if let Some(timeout) = self.connect_timeout {
-            Ok(TcpStream::connect_timeout(&self.addr, timeout)?)
+        let stream = if let Some(timeout) = self.connect_timeout {
+            TcpStream::connect_timeout(&self.addr, timeout)?
         } else {
-            Ok(TcpStream::connect(self.addr)?)
-        }
+            TcpStream::connect(self.addr)?
+        };
+        set_nodelay(&stream);
+        Ok(stream)
     }
 
     pub fn device<S: Into<String>>(&self, serial: S) -> AdbDevice {
         let mut device = AdbDevice::new(serial, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
     pub fn device_by_transport_id(&self, transport_id: u64) -> AdbDevice {
         let mut device = AdbDevice::with_transport_id(transport_id, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
     pub fn device_from_short(&self, info: &DeviceShort) -> AdbDevice {
         let mut device = AdbDevice::from_device_short(info, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
     pub fn device_from_long(&self, info: &DeviceLong) -> AdbDevice {
         let mut device = AdbDevice::from_device_long(info, self.addr);
         device.connect_timeout = self.connect_timeout;
+        device.transfer_io_timeout = self.transfer_io_timeout;
         device
     }
 
@@ -245,6 +277,9 @@ where
     pub properties: HashMap<String, String>,
     pub addr: T,
     pub connect_timeout: Option<Duration>,
+    /// Opt-in idle timeout for sync push/pull connections only.
+    /// `None` (default) means no read/write timeout.
+    pub transfer_io_timeout: Option<Duration>,
 }
 
 impl<T> AdbDevice<T>
@@ -259,6 +294,7 @@ where
             properties: HashMap::new(),
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -270,6 +306,7 @@ where
             properties: HashMap::new(),
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -283,6 +320,17 @@ where
         self
     }
 
+    /// Set an opt-in idle timeout scoped to sync push/pull connections
+    /// (including the pull `STAT` lookup). When set, a transfer whose
+    /// socket stays idle longer than `timeout` fails instead of hanging
+    /// while holding the local file open. It never applies to shell,
+    /// logcat, exec, or forwarded streams, which keep their
+    /// no-idle-timeout contract. Default `None` = no timeout.
+    pub fn with_transfer_io_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.transfer_io_timeout = timeout;
+        self
+    }
+
     pub fn from_device_short(info: &DeviceShort, addr: T) -> Self {
         Self {
             serial: Some(info.serial.clone()),
@@ -291,6 +339,7 @@ where
             properties: HashMap::new(),
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -315,6 +364,7 @@ where
             properties,
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -334,7 +384,10 @@ where
             let mut last_err = None;
             for sock_addr in self.addr.to_socket_addrs()? {
                 match TcpStream::connect_timeout(&sock_addr, timeout) {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => {
+                        set_nodelay(&stream);
+                        return Ok(stream);
+                    }
                     Err(err) => last_err = Some(err),
                 }
             }
@@ -342,7 +395,9 @@ where
                 AdbError::connection_failed("Failed to resolve ADB server address")
             }))
         } else {
-            Ok(TcpStream::connect(&self.addr)?)
+            let stream = TcpStream::connect(&self.addr)?;
+            set_nodelay(&stream);
+            Ok(stream)
         }
     }
 
@@ -568,10 +623,45 @@ where
         connection.read_until_close()
     }
 
+    /// Apply the opt-in transfer idle timeout to one sync push/pull
+    /// connection. No-op when `transfer_io_timeout` is `None`.
+    fn apply_transfer_io_timeout(&self, conn: &TcpStream) {
+        if let Some(timeout) = self.transfer_io_timeout {
+            let _ = conn.set_read_timeout(Some(timeout));
+            let _ = conn.set_write_timeout(Some(timeout));
+        }
+    }
+
     /// Push a local file to `remote` using native ADB `sync:SEND` (zero `adb` subprocess).
     pub fn push(&self, local: impl AsRef<Path>, remote: &str) -> AdbResult<()> {
         self.push_with_mode(local, remote, sync_protocol::DEFAULT_PUSH_MODE)?;
         Ok(())
+    }
+
+    /// Like [`Self::push`], reporting byte progress (total = local file
+    /// size for regular files, `None` otherwise). The callback returning
+    /// `false` cancels the transfer with [`AdbError::Cancelled`].
+    ///
+    /// Unlike [`Self::push`] (`AdbResult<()>`), this returns
+    /// `AdbResult<usize>` with the bytes transferred. The initial
+    /// `transferred == 0` callback runs before the `SEND` frame is
+    /// written, so cancelling there does not create or truncate the
+    /// remote file; cancelling mid-transfer may leave a partial remote
+    /// file. The final (100%) callback fires after the last `DATA` chunk
+    /// is written, before the `DONE` frame and the peer's `OKAY`
+    /// acknowledgement, so it does not by itself prove the push landed.
+    pub fn push_with_progress(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        progress: impl FnMut(TransferProgress) -> bool,
+    ) -> AdbResult<usize> {
+        self.push_with_mode_and_progress(
+            local,
+            remote,
+            sync_protocol::DEFAULT_PUSH_MODE,
+            Some(progress),
+        )
     }
 
     pub fn push_with_mode(
@@ -580,15 +670,37 @@ where
         remote: &str,
         mode: u32,
     ) -> AdbResult<usize> {
+        self.push_with_mode_and_progress(local, remote, mode, None::<fn(TransferProgress) -> bool>)
+    }
+
+    /// Push a local file with an explicit mode and optional progress
+    /// callback; see [`Self::push_with_progress`] for callback semantics.
+    pub fn push_with_mode_and_progress(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        mode: u32,
+        progress: Option<impl FnMut(TransferProgress) -> bool>,
+    ) -> AdbResult<usize> {
         let local_path = local.as_ref();
         let mut file = File::open(local_path)?;
-        let mtime = file
-            .metadata()
-            .ok()
+        let metadata = file.metadata().ok();
+        // Only regular files have a meaningful total; special files
+        // (FIFO/device) report len 0 or garbage.
+        let total = metadata
+            .as_ref()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len());
+        let mtime = metadata
             .and_then(|meta| meta.modified().ok())
             .map(sync_protocol::system_time_to_u32)
             .unwrap_or_else(sync_protocol::current_unix_timestamp_u32);
-        let written = self.push_reader_with_mtime(&mut file, remote, mode, mtime)?;
+        let mut progress = progress;
+        let progress: Option<LocalProgressCallback<'_>> = match progress.as_mut() {
+            Some(callback) => Some(callback),
+            None => None,
+        };
+        let written = self.push_reader_inner(&mut file, remote, mode, mtime, total, progress)?;
         debug!(
             "sync SEND {:?} -> {} ({} bytes, mode {:o})",
             local_path,
@@ -606,23 +718,102 @@ where
 
     pub fn push_reader_with_mtime<R: Read>(
         &self,
-        mut reader: R,
+        reader: R,
         remote: &str,
         mode: u32,
         mtime: u32,
     ) -> AdbResult<usize> {
+        self.push_reader_inner(reader, remote, mode, mtime, None, None)
+    }
+
+    /// Like [`Self::push_reader`], reporting byte progress. Pass the
+    /// expected byte count as `total` when known; the callback returning
+    /// `false` cancels the transfer. See [`Self::push_with_progress`] for
+    /// cancel/partial-file semantics.
+    pub fn push_reader_with_progress<R: Read>(
+        &self,
+        reader: R,
+        remote: &str,
+        mode: u32,
+        total: Option<u64>,
+        mut progress: impl FnMut(TransferProgress) -> bool,
+    ) -> AdbResult<usize> {
+        let mtime = sync_protocol::current_unix_timestamp_u32();
+        self.push_reader_inner(reader, remote, mode, mtime, total, Some(&mut progress))
+    }
+
+    fn push_reader_inner<R: Read>(
+        &self,
+        mut reader: R,
+        remote: &str,
+        mode: u32,
+        mtime: u32,
+        total: Option<u64>,
+        progress: Option<LocalProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
         let mut conn = self.open_transport(None)?;
+        self.apply_transfer_io_timeout(&conn);
         conn.send_cmd_then_check_okay("sync:")?;
-        sync_protocol::write_send_stream_blocking(&mut conn, &mut reader, remote, mode, mtime)
+        sync_protocol::write_send_stream_blocking_with_progress(
+            &mut conn,
+            &mut reader,
+            remote,
+            mode,
+            mtime,
+            total,
+            progress,
+        )
     }
 
     pub fn pull(&self, src: &str, dest: impl AsRef<Path>) -> AdbResult<usize> {
+        self.pull_inner(src, dest, None)
+    }
+
+    /// Like [`Self::pull`], reporting byte progress. The total comes from
+    /// a `sync:STAT` lookup before the transfer: only regular files yield
+    /// a total (symlinks/directories/devices and failed lookups give
+    /// `None`); note the v1 `STAT` size is 32-bit, so files of 4 GiB or
+    /// more report a truncated total. The callback returning `false`
+    /// cancels: at `transferred == 0` no local file is created,
+    /// mid-transfer the partial file is left in place.
+    pub fn pull_with_progress(
+        &self,
+        src: &str,
+        dest: impl AsRef<Path>,
+        mut progress: impl FnMut(TransferProgress) -> bool,
+    ) -> AdbResult<usize> {
+        self.pull_inner(src, dest, Some(&mut progress))
+    }
+
+    fn pull_inner(
+        &self,
+        src: &str,
+        dest: impl AsRef<Path>,
+        mut progress: Option<LocalProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
+        let total = match &progress {
+            Some(_) => self
+                .stat_inner(src, true)
+                .ok()
+                .and_then(|info| sync_protocol::regular_file_stat_total(info.mode, info.size)),
+            None => None,
+        };
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(0, total)) {
+                return Err(AdbError::cancelled(0));
+            }
+        }
         let mut size = 0;
         let mut file = File::create(dest.as_ref())?;
-        for content in self.iter_content(src)? {
+        for content in self.iter_content_inner(src, true)? {
             let chunk = content?;
             file.write_all(&chunk)?;
             size += chunk.len();
+            if let Some(callback) = progress.as_deref_mut() {
+                if !callback(TransferProgress::new(size as u64, total)) {
+                    return Err(AdbError::cancelled(size as u64));
+                }
+            }
         }
         file.flush()?;
         Ok(size)
@@ -698,7 +889,11 @@ where
     }
 
     pub fn stat(&self, path: &str) -> AdbResult<FileInfo> {
-        let mut conn = self.prepare_sync(path, "STAT")?;
+        self.stat_inner(path, false)
+    }
+
+    fn stat_inner(&self, path: &str, transfer: bool) -> AdbResult<FileInfo> {
+        let mut conn = self.prepare_sync_inner(path, "STAT", transfer)?;
         let id = conn.recv_exact(4)?;
         if id.as_slice() == sync_protocol::ID_STAT {
             let current_data = conn.recv_exact(12)?;
@@ -732,8 +927,20 @@ where
     }
 
     pub fn prepare_sync(&self, path: &str, command: &str) -> AdbResult<TcpStream> {
+        self.prepare_sync_inner(path, command, false)
+    }
+
+    fn prepare_sync_inner(
+        &self,
+        path: &str,
+        command: &str,
+        transfer: bool,
+    ) -> AdbResult<TcpStream> {
         debug!("sync {:?} path={:?}", command, path);
         let mut conn = self.open_transport(None)?;
+        if transfer {
+            self.apply_transfer_io_timeout(&conn);
+        }
         conn.send_cmd_then_check_okay("sync:")?;
         let command_id: [u8; 4] = command
             .as_bytes()
@@ -745,7 +952,15 @@ where
     }
 
     pub fn iter_content(&self, path: &str) -> AdbResult<impl Iterator<Item = AdbResult<Vec<u8>>>> {
-        let mut connection = self.prepare_sync(path, "RECV")?;
+        self.iter_content_inner(path, false)
+    }
+
+    fn iter_content_inner(
+        &self,
+        path: &str,
+        transfer: bool,
+    ) -> AdbResult<impl Iterator<Item = AdbResult<Vec<u8>>>> {
+        let mut connection = self.prepare_sync_inner(path, "RECV", transfer)?;
         let mut done = false;
         Ok(std::iter::from_fn(move || {
             if done {

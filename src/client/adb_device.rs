@@ -11,6 +11,7 @@ use crate::client::common::{
     extract_reverse_item_from_output, DeviceTextCommand,
 };
 use crate::errors::{AdbError, AdbResult};
+use crate::progress::{ProgressCallback, TransferProgress};
 use crate::protocols::shell_v2::{ShellV2Output, ShellV2Session};
 use crate::protocols::tokio_async::AdbProtocol;
 use crate::sync_protocol::{self, RecvFrame};
@@ -45,6 +46,9 @@ where
     pub properties: HashMap<String, String>,
     pub addr: T,
     pub connect_timeout: Option<Duration>,
+    /// Opt-in idle timeout for sync push/pull operations only.
+    /// `None` (default) means no I/O timeout.
+    pub transfer_io_timeout: Option<Duration>,
 }
 
 impl<T> AdbDevice<T>
@@ -62,6 +66,7 @@ where
             properties: HashMap::new(),
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -73,6 +78,7 @@ where
             properties: HashMap::new(),
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -86,6 +92,16 @@ where
         self
     }
 
+    /// Set an opt-in idle timeout scoped to sync push/pull operations
+    /// (including the pull `STAT` lookup): each transfer I/O step that
+    /// stays idle longer than `timeout` fails instead of hanging. It
+    /// never applies to shell, logcat, exec, or forwarded streams, which
+    /// keep their no-idle-timeout contract. Default `None` = no timeout.
+    pub fn with_transfer_io_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.transfer_io_timeout = timeout;
+        self
+    }
+
     pub fn from_device_short(info: &DeviceShort, addr: T) -> Self {
         AdbDevice {
             serial: Some(info.serial.clone()),
@@ -94,6 +110,7 @@ where
             properties: HashMap::new(),
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -118,6 +135,7 @@ where
             properties,
             addr,
             connect_timeout: None,
+            transfer_io_timeout: None,
         }
     }
 
@@ -409,6 +427,33 @@ where
         Ok(())
     }
 
+    /// Like [`Self::push`], reporting byte progress (total = local file
+    /// size for regular files, `None` otherwise). The callback returning
+    /// `false` cancels the transfer with [`AdbError::Cancelled`].
+    ///
+    /// Unlike [`Self::push`] (`AdbResult<()>`), this returns
+    /// `AdbResult<usize>` with the bytes transferred. The initial
+    /// `transferred == 0` callback runs before the `SEND` frame is
+    /// written, so cancelling there does not create or truncate the
+    /// remote file; cancelling mid-transfer may leave a partial remote
+    /// file. The final (100%) callback fires after the last `DATA` chunk
+    /// is written, before the `DONE` frame and the peer's `OKAY`
+    /// acknowledgement, so it does not by itself prove the push landed.
+    pub async fn push_with_progress(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        progress: impl FnMut(TransferProgress) -> bool + Send,
+    ) -> AdbResult<usize> {
+        self.push_with_mode_and_progress(
+            local,
+            remote,
+            sync_protocol::DEFAULT_PUSH_MODE,
+            Some(progress),
+        )
+        .await
+    }
+
     /// Push a local file to `remote` with an explicit POSIX permission mode
     /// (e.g. `0o755` or `0o100755`), returning total bytes transferred.
     pub async fn push_with_mode(
@@ -417,17 +462,39 @@ where
         remote: &str,
         mode: u32,
     ) -> AdbResult<usize> {
+        self.push_with_mode_and_progress(local, remote, mode, None::<fn(TransferProgress) -> bool>)
+            .await
+    }
+
+    /// Push a local file with an explicit mode and optional progress
+    /// callback; see [`Self::push_with_progress`] for callback semantics.
+    pub async fn push_with_mode_and_progress(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        mode: u32,
+        progress: Option<impl FnMut(TransferProgress) -> bool + Send>,
+    ) -> AdbResult<usize> {
         let local_path = local.as_ref();
         let mut file = AsyncFile::open(local_path).await?;
-        let mtime = file
-            .metadata()
-            .await
-            .ok()
+        let metadata = file.metadata().await.ok();
+        // Only regular files have a meaningful total; special files
+        // (FIFO/device) report len 0 or garbage.
+        let total = metadata
+            .as_ref()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len());
+        let mtime = metadata
             .and_then(|meta| meta.modified().ok())
             .map(sync_protocol::system_time_to_u32)
             .unwrap_or_else(sync_protocol::current_unix_timestamp_u32);
+        let mut progress = progress;
+        let progress: Option<ProgressCallback<'_>> = match progress.as_mut() {
+            Some(callback) => Some(callback),
+            None => None,
+        };
         let written = self
-            .push_reader_with_mtime(&mut file, remote, mode, mtime)
+            .push_reader_inner(&mut file, remote, mode, mtime, total, progress)
             .await?;
         debug!(
             "sync SEND {:?} -> {} ({} bytes, mode {:o})",
@@ -456,26 +523,122 @@ where
     /// with explicit permission mode and Unix `mtime` (seconds).
     pub async fn push_reader_with_mtime<R: AsyncRead + Unpin>(
         &self,
-        mut reader: R,
+        reader: R,
         remote: &str,
         mode: u32,
         mtime: u32,
     ) -> AdbResult<usize> {
+        self.push_reader_inner(reader, remote, mode, mtime, None, None)
+            .await
+    }
+
+    /// Like [`Self::push_reader`], reporting byte progress. Pass the
+    /// expected byte count as `total` when known so the callback can
+    /// derive a percentage; the callback returning `false` cancels. See
+    /// [`Self::push_with_progress`] for cancel/partial-file semantics.
+    pub async fn push_reader_with_progress<R: AsyncRead + Unpin>(
+        &self,
+        reader: R,
+        remote: &str,
+        mode: u32,
+        total: Option<u64>,
+        mut progress: impl FnMut(TransferProgress) -> bool + Send,
+    ) -> AdbResult<usize> {
+        let mtime = sync_protocol::current_unix_timestamp_u32();
+        self.push_reader_inner(reader, remote, mode, mtime, total, Some(&mut progress))
+            .await
+    }
+
+    async fn push_reader_inner<R: AsyncRead + Unpin>(
+        &self,
+        mut reader: R,
+        remote: &str,
+        mode: u32,
+        mtime: u32,
+        total: Option<u64>,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
         let mut conn = self.open_transport(None).await?;
-        conn.send_cmd_then_check_okay("sync:").await?;
-        sync_protocol::write_send_stream(&mut conn, &mut reader, remote, mode, mtime).await
+        sync_protocol::with_transfer_io_timeout(self.transfer_io_timeout, async {
+            conn.send_cmd_then_check_okay("sync:").await
+        })
+        .await?;
+        sync_protocol::write_send_stream_with_progress_timeout(
+            &mut conn,
+            &mut reader,
+            remote,
+            mode,
+            mtime,
+            total,
+            progress,
+            self.transfer_io_timeout,
+        )
+        .await
     }
 
     /// Pull a remote file to `dest` via native ADB `sync:RECV` using async `tokio::fs::File`.
     pub async fn pull(&self, src: &str, dest: impl AsRef<Path>) -> AdbResult<usize> {
+        self.pull_inner(src, dest, None).await
+    }
+
+    /// Like [`Self::pull`], reporting byte progress. The total comes from
+    /// a `sync:STAT` lookup before the transfer: only regular files yield
+    /// a total (symlinks/directories/devices and failed lookups give
+    /// `None`); note the v1 `STAT` size is 32-bit, so files of 4 GiB or
+    /// more report a truncated total. The callback returning `false`
+    /// cancels: at `transferred == 0` no local file is created,
+    /// mid-transfer the partial file is left in place.
+    pub async fn pull_with_progress(
+        &self,
+        src: &str,
+        dest: impl AsRef<Path>,
+        mut progress: impl FnMut(TransferProgress) -> bool + Send,
+    ) -> AdbResult<usize> {
+        self.pull_inner(src, dest, Some(&mut progress)).await
+    }
+
+    async fn pull_inner(
+        &self,
+        src: &str,
+        dest: impl AsRef<Path>,
+        mut progress: Option<ProgressCallback<'_>>,
+    ) -> AdbResult<usize> {
+        let total = match &progress {
+            Some(_) => {
+                sync_protocol::with_transfer_io_timeout(self.transfer_io_timeout, self.stat(src))
+                    .await
+                    .ok()
+                    .and_then(|info| sync_protocol::regular_file_stat_total(info.mode, info.size))
+            }
+            None => None,
+        };
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(0, total)) {
+                return Err(AdbError::cancelled(0));
+            }
+        }
         let mut size = 0;
         let mut file = AsyncFile::create(dest.as_ref()).await?;
-        let stream = self.iter_content(src).await?;
+        let stream = sync_protocol::with_transfer_io_timeout(
+            self.transfer_io_timeout,
+            self.iter_content(src),
+        )
+        .await?;
         pin_mut!(stream);
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) =
+            sync_protocol::with_transfer_io_timeout(self.transfer_io_timeout, async {
+                Ok(stream.next().await)
+            })
+            .await?
+        {
             let data = chunk?;
             file.write_all(&data).await?;
             size += data.len();
+            if let Some(callback) = progress.as_deref_mut() {
+                if !callback(TransferProgress::new(size as u64, total)) {
+                    return Err(AdbError::cancelled(size as u64));
+                }
+            }
         }
         file.flush().await?;
         Ok(size)

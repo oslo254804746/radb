@@ -1,4 +1,5 @@
 use crate::errors::{AdbError, AdbResult};
+use crate::progress::{LocalProgressCallback, ProgressCallback, TransferProgress};
 use futures_util::future::poll_fn;
 use std::io::{ErrorKind, Read, Write};
 use std::pin::Pin;
@@ -33,6 +34,38 @@ pub const S_IFREG: u32 = 0o100_000;
 
 /// Default permission mode used for `sync:SEND` (`S_IFREG | 0o644`).
 pub const DEFAULT_PUSH_MODE: u32 = S_IFREG | 0o644;
+
+/// Total byte count usable for pull progress from a sync `STAT` (v1) reply.
+///
+/// Only regular files qualify: for symlinks `STAT` reports the link itself
+/// (its size is the target-path length, not the pulled content), and for
+/// directories/devices the size is meaningless, so those return `None`.
+/// Note the v1 `STAT` size field is 32-bit, so files of 4 GiB or more
+/// report a truncated size.
+pub fn regular_file_stat_total(mode: u32, size: u32) -> Option<u64> {
+    if mode & S_IFMT == S_IFREG {
+        Some(size as u64)
+    } else {
+        None
+    }
+}
+
+/// Bound one async transfer I/O step by an opt-in idle timeout.
+///
+/// `None` (the default everywhere) leaves the step unbounded, preserving
+/// the no-idle-timeout contract of long-lived streams; only sync push/pull
+/// connections opt in via `transfer_io_timeout`.
+pub(crate) async fn with_transfer_io_timeout<T>(
+    timeout: Option<Duration>,
+    fut: impl std::future::Future<Output = AdbResult<T>>,
+) -> AdbResult<T> {
+    match timeout {
+        None => fut.await,
+        Some(duration) => tokio::time::timeout(duration, fut)
+            .await
+            .map_err(|_| AdbError::timeout(duration.as_secs().max(1)))?,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecvFrame {
@@ -316,12 +349,12 @@ where
 async fn resolve_early_send_write_error<S>(
     stream: &mut S,
     remote_path: &str,
-    write_err: std::io::Error,
+    write_err: AdbError,
 ) -> AdbError
 where
     S: AsyncRead + Unpin + ?Sized,
 {
-    if is_peer_closed_write_error(&write_err) {
+    if matches!(&write_err, AdbError::Io(err) if is_peer_closed_write_error(err)) {
         if let Ok(Err(err @ AdbError::ProtocolError { .. })) = tokio::time::timeout(
             EARLY_FAIL_READ_TIMEOUT,
             read_send_response(stream, remote_path),
@@ -331,7 +364,7 @@ where
             return err;
         }
     }
-    AdbError::from(write_err)
+    write_err
 }
 
 fn read_send_response_blocking<S>(stream: &mut S, remote_path: &str) -> AdbResult<()>
@@ -395,8 +428,73 @@ where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
     R: AsyncRead + Unpin + ?Sized,
 {
+    write_send_stream_with_progress(stream, reader, remote_path, mode, mtime, None, None).await
+}
+
+/// Like [`write_send_stream`], reporting byte progress after each `DATA`
+/// chunk. `total` is the expected byte count when known; the callback
+/// returning `false` cancels the transfer with [`AdbError::Cancelled`].
+///
+/// The initial `transferred == 0` callback runs before the `SEND` frame is
+/// written, so cancelling there does not create or truncate the remote
+/// file. Cancelling mid-transfer may leave a partial remote file. The
+/// final (100%) callback fires after the last `DATA` chunk is written,
+/// before the `DONE` frame and the peer's `OKAY` acknowledgement.
+pub async fn write_send_stream_with_progress<S, R>(
+    stream: &mut S,
+    reader: &mut R,
+    remote_path: &str,
+    mode: u32,
+    mtime: u32,
+    total: Option<u64>,
+    progress: Option<ProgressCallback<'_>>,
+) -> AdbResult<usize>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    R: AsyncRead + Unpin + ?Sized,
+{
+    write_send_stream_with_progress_timeout(
+        stream,
+        reader,
+        remote_path,
+        mode,
+        mtime,
+        total,
+        progress,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_send_stream_with_progress_timeout<S, R>(
+    stream: &mut S,
+    reader: &mut R,
+    remote_path: &str,
+    mode: u32,
+    mtime: u32,
+    total: Option<u64>,
+    mut progress: Option<ProgressCallback<'_>>,
+    io_timeout: Option<Duration>,
+) -> AdbResult<usize>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    R: AsyncRead + Unpin + ?Sized,
+{
+    // Initial callback first: cancelling at 0 must not send the SEND frame
+    // (which would create/truncate the remote file).
+    if let Some(callback) = progress.as_deref_mut() {
+        if !callback(TransferProgress::new(0, total)) {
+            return Err(AdbError::cancelled(0));
+        }
+    }
+
     let send_req = encode_send_request(remote_path, mode)?;
-    if let Err(err) = stream.write_all(&send_req).await {
+    if let Err(err) = with_transfer_io_timeout(io_timeout, async {
+        stream.write_all(&send_req).await.map_err(AdbError::from)
+    })
+    .await
+    {
         return Err(resolve_early_send_write_error(stream, remote_path, err).await);
     }
 
@@ -406,7 +504,13 @@ where
     loop {
         let mut filled = 0;
         while filled < SYNC_DATA_MAX {
-            let n = reader.read(&mut buf[filled..]).await?;
+            let n = with_transfer_io_timeout(io_timeout, async {
+                reader
+                    .read(&mut buf[filled..])
+                    .await
+                    .map_err(AdbError::from)
+            })
+            .await?;
             if n == 0 {
                 break;
             }
@@ -417,20 +521,40 @@ where
         }
 
         let header = encode_data_header(filled)?;
-        match write_all_or_early_read(stream, &header).await {
+        match with_transfer_io_timeout(io_timeout, async {
+            write_all_or_early_read(stream, &header)
+                .await
+                .map_err(AdbError::from)
+        })
+        .await
+        {
             Ok(WriteOrEarlyRead::Written) => {}
             Ok(WriteOrEarlyRead::EarlyRead(prefix)) => {
-                finish_send_response_with_prefix(stream, remote_path, &prefix).await?;
+                with_transfer_io_timeout(
+                    io_timeout,
+                    finish_send_response_with_prefix(stream, remote_path, &prefix),
+                )
+                .await?;
                 return Ok(total_bytes);
             }
             Err(err) => {
                 return Err(resolve_early_send_write_error(stream, remote_path, err).await);
             }
         }
-        match write_all_or_early_read(stream, &buf[..filled]).await {
+        match with_transfer_io_timeout(io_timeout, async {
+            write_all_or_early_read(stream, &buf[..filled])
+                .await
+                .map_err(AdbError::from)
+        })
+        .await
+        {
             Ok(WriteOrEarlyRead::Written) => {}
             Ok(WriteOrEarlyRead::EarlyRead(prefix)) => {
-                finish_send_response_with_prefix(stream, remote_path, &prefix).await?;
+                with_transfer_io_timeout(
+                    io_timeout,
+                    finish_send_response_with_prefix(stream, remote_path, &prefix),
+                )
+                .await?;
                 return Ok(total_bytes);
             }
             Err(err) => {
@@ -438,24 +562,43 @@ where
             }
         }
         total_bytes += filled;
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(total_bytes as u64, total)) {
+                return Err(AdbError::cancelled(total_bytes as u64));
+            }
+        }
     }
 
     let done = encode_done_frame(mtime);
-    match write_all_or_early_read(stream, &done).await {
+    match with_transfer_io_timeout(io_timeout, async {
+        write_all_or_early_read(stream, &done)
+            .await
+            .map_err(AdbError::from)
+    })
+    .await
+    {
         Ok(WriteOrEarlyRead::Written) => {}
         Ok(WriteOrEarlyRead::EarlyRead(prefix)) => {
-            finish_send_response_with_prefix(stream, remote_path, &prefix).await?;
+            with_transfer_io_timeout(
+                io_timeout,
+                finish_send_response_with_prefix(stream, remote_path, &prefix),
+            )
+            .await?;
             return Ok(total_bytes);
         }
         Err(err) => {
             return Err(resolve_early_send_write_error(stream, remote_path, err).await);
         }
     }
-    if let Err(err) = stream.flush().await {
+    if let Err(err) = with_transfer_io_timeout(io_timeout, async {
+        stream.flush().await.map_err(AdbError::from)
+    })
+    .await
+    {
         return Err(resolve_early_send_write_error(stream, remote_path, err).await);
     }
 
-    read_send_response(stream, remote_path).await?;
+    with_transfer_io_timeout(io_timeout, read_send_response(stream, remote_path)).await?;
     Ok(total_bytes)
 }
 
@@ -471,6 +614,39 @@ where
     S: Read + Write + ?Sized,
     R: Read + ?Sized,
 {
+    write_send_stream_blocking_with_progress(stream, reader, remote_path, mode, mtime, None, None)
+}
+
+/// Like [`write_send_stream_blocking`], reporting byte progress after each
+/// `DATA` chunk. The callback returning `false` cancels the transfer with
+/// [`AdbError::Cancelled`].
+///
+/// The initial `transferred == 0` callback runs before the `SEND` frame is
+/// written, so cancelling there does not create or truncate the remote
+/// file. Cancelling mid-transfer may leave a partial remote file. The
+/// final (100%) callback fires after the last `DATA` chunk is written,
+/// before the `DONE` frame and the peer's `OKAY` acknowledgement.
+pub fn write_send_stream_blocking_with_progress<S, R>(
+    stream: &mut S,
+    reader: &mut R,
+    remote_path: &str,
+    mode: u32,
+    mtime: u32,
+    total: Option<u64>,
+    mut progress: Option<LocalProgressCallback<'_>>,
+) -> AdbResult<usize>
+where
+    S: Read + Write + ?Sized,
+    R: Read + ?Sized,
+{
+    // Initial callback first: cancelling at 0 must not send the SEND frame
+    // (which would create/truncate the remote file).
+    if let Some(callback) = progress.as_deref_mut() {
+        if !callback(TransferProgress::new(0, total)) {
+            return Err(AdbError::cancelled(0));
+        }
+    }
+
     let send_req = encode_send_request(remote_path, mode)?;
     if let Err(err) = stream.write_all(&send_req) {
         return Err(resolve_early_send_write_error_blocking(
@@ -512,6 +688,11 @@ where
             ));
         }
         total_bytes += filled;
+        if let Some(callback) = progress.as_deref_mut() {
+            if !callback(TransferProgress::new(total_bytes as u64, total)) {
+                return Err(AdbError::cancelled(total_bytes as u64));
+            }
+        }
     }
 
     let done = encode_done_frame(mtime);
@@ -633,5 +814,235 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AdbError::ProtocolError { .. }));
         assert!(err.to_string().contains("Read-only file system"));
+    }
+
+    struct OkayReplyStream {
+        written: Vec<u8>,
+        reply: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for OkayReplyStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.reply, buf)
+        }
+    }
+
+    impl Write for OkayReplyStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocking_send_reports_progress_per_chunk() {
+        let payload_len = SYNC_DATA_MAX * 2 + 10;
+        let mut stream = OkayReplyStream {
+            written: Vec::new(),
+            reply: std::io::Cursor::new(b"OKAY\0\0\0\0".to_vec()),
+        };
+        let mut reader = std::io::Cursor::new(vec![0xbb_u8; payload_len]);
+        let mut seen: Vec<TransferProgress> = Vec::new();
+        let written = write_send_stream_blocking_with_progress(
+            &mut stream,
+            &mut reader,
+            "/data/local/tmp/progress.bin",
+            0o644,
+            1_700_000_000,
+            Some(payload_len as u64),
+            Some(&mut |progress| {
+                seen.push(progress);
+                true
+            }),
+        )
+        .unwrap();
+        assert_eq!(written, payload_len);
+        let transferred: Vec<u64> = seen.iter().map(|p| p.transferred).collect();
+        assert_eq!(
+            transferred,
+            vec![
+                0,
+                SYNC_DATA_MAX as u64,
+                (SYNC_DATA_MAX * 2) as u64,
+                payload_len as u64
+            ]
+        );
+        assert_eq!(seen.last().unwrap().percent(), Some(100.0));
+    }
+
+    #[test]
+    fn blocking_send_progress_callback_can_cancel() {
+        let mut stream = OkayReplyStream {
+            written: Vec::new(),
+            reply: std::io::Cursor::new(b"OKAY\0\0\0\0".to_vec()),
+        };
+        let mut reader = std::io::Cursor::new(vec![0xcc_u8; SYNC_DATA_MAX * 3]);
+        let err = write_send_stream_blocking_with_progress(
+            &mut stream,
+            &mut reader,
+            "/data/local/tmp/cancel.bin",
+            0o644,
+            1_700_000_000,
+            None,
+            Some(&mut |progress| progress.transferred == 0),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AdbError::Cancelled {
+                transferred
+            } if transferred == SYNC_DATA_MAX as u64
+        ));
+    }
+
+    #[test]
+    fn blocking_send_cancel_at_zero_writes_no_send_frame() {
+        let mut stream = OkayReplyStream {
+            written: Vec::new(),
+            reply: std::io::Cursor::new(b"OKAY\0\0\0\0".to_vec()),
+        };
+        let mut reader = std::io::Cursor::new(vec![0xdd_u8; 1024]);
+        let err = write_send_stream_blocking_with_progress(
+            &mut stream,
+            &mut reader,
+            "/data/local/tmp/never-created.bin",
+            0o644,
+            1_700_000_000,
+            Some(1024),
+            Some(&mut |_progress| false),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AdbError::Cancelled { transferred: 0 }));
+        assert!(
+            stream.written.is_empty(),
+            "cancel at 0 must not write the SEND frame, wrote {:?}",
+            &stream.written[..stream.written.len().min(16)]
+        );
+    }
+
+    #[test]
+    fn regular_file_stat_total_only_for_regular_files() {
+        assert_eq!(regular_file_stat_total(0o100_644, 1234), Some(1234));
+        // Symlink: size is the target-path length, not content length.
+        assert_eq!(regular_file_stat_total(0o120_777, 18), None);
+        assert_eq!(regular_file_stat_total(0o040_755, 4096), None); // dir
+        assert_eq!(regular_file_stat_total(0o020_666, 0), None); // char dev
+        assert_eq!(regular_file_stat_total(0, 0), None); // missing
+    }
+
+    /// Spawn a fake adbd sync peer on one end of a duplex pipe: drain the
+    /// SEND/DATA/DONE frames, record raw bytes, then reply OKAY.
+    fn spawn_okay_peer(mut peer: tokio::io::DuplexStream) -> tokio::task::JoinHandle<Vec<u8>> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut received = Vec::new();
+            let mut buf = [0_u8; 8192];
+            loop {
+                match peer.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        if received.windows(4).any(|w| w == ID_DONE) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = peer.write_all(b"OKAY\0\0\0\0").await;
+            let _ = peer.flush().await;
+            received
+        })
+    }
+
+    #[tokio::test]
+    async fn async_send_reports_progress_per_chunk() {
+        let payload_len = SYNC_DATA_MAX * 2 + 10;
+        let (mut client, peer) = tokio::io::duplex(1 << 20);
+        let peer_task = spawn_okay_peer(peer);
+        let mut reader = std::io::Cursor::new(vec![0xbb_u8; payload_len]);
+        let mut seen: Vec<TransferProgress> = Vec::new();
+        let written = write_send_stream_with_progress(
+            &mut client,
+            &mut reader,
+            "/data/local/tmp/progress.bin",
+            0o644,
+            1_700_000_000,
+            Some(payload_len as u64),
+            Some(&mut |progress| {
+                seen.push(progress);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, payload_len);
+        let transferred: Vec<u64> = seen.iter().map(|p| p.transferred).collect();
+        assert_eq!(
+            transferred,
+            vec![
+                0,
+                SYNC_DATA_MAX as u64,
+                (SYNC_DATA_MAX * 2) as u64,
+                payload_len as u64
+            ]
+        );
+        assert_eq!(seen.last().unwrap().percent(), Some(100.0));
+        let received = peer_task.await.unwrap();
+        assert!(received.starts_with(ID_SEND));
+    }
+
+    #[tokio::test]
+    async fn async_send_progress_callback_can_cancel() {
+        let (mut client, peer) = tokio::io::duplex(1 << 20);
+        let peer_task = spawn_okay_peer(peer);
+        let mut reader = std::io::Cursor::new(vec![0xcc_u8; SYNC_DATA_MAX * 3]);
+        let err = write_send_stream_with_progress(
+            &mut client,
+            &mut reader,
+            "/data/local/tmp/cancel.bin",
+            0o644,
+            1_700_000_000,
+            None,
+            Some(&mut |progress| progress.transferred == 0),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AdbError::Cancelled { transferred }
+                if transferred == SYNC_DATA_MAX as u64
+        ));
+        drop(client);
+        let _ = peer_task.await;
+    }
+
+    #[tokio::test]
+    async fn async_send_cancel_at_zero_writes_no_send_frame() {
+        let (mut client, mut peer) = tokio::io::duplex(4096);
+        let mut reader = std::io::Cursor::new(vec![0xdd_u8; 1024]);
+        let err = write_send_stream_with_progress(
+            &mut client,
+            &mut reader,
+            "/data/local/tmp/never-created.bin",
+            0o644,
+            1_700_000_000,
+            Some(1024),
+            Some(&mut |_progress| false),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AdbError::Cancelled { transferred: 0 }));
+        // Nothing may have been written to the peer.
+        let mut buf = [0_u8; 64];
+        let read = tokio::time::timeout(
+            Duration::from_millis(100),
+            tokio::io::AsyncReadExt::read(&mut peer, &mut buf),
+        )
+        .await;
+        assert!(read.is_err(), "cancel at 0 wrote bytes to the peer");
     }
 }
