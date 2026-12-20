@@ -811,6 +811,7 @@ where
             size += chunk.len();
             if let Some(callback) = progress.as_deref_mut() {
                 if !callback(TransferProgress::new(size as u64, total)) {
+                    let _ = file.flush();
                     return Err(AdbError::cancelled(size as u64));
                 }
             }
