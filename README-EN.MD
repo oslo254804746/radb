@@ -15,7 +15,7 @@ A production-grade async Rust implementation of [openatx/adbutils](https://githu
 
 ```toml
 [dependencies]
-radb = "0.2.0"
+radb = "0.3.0"
 ```
 
 ### Example Code
@@ -70,7 +70,7 @@ fn main() -> AdbResult<()> {
 | ✅ Short-Lived Connections | `AdbClient` stores `SocketAddr` and opens independent connections per request, eliminating single-socket `EOF` |
 | ✅ Device & Hotplug Tracking | `devices` / `devices_long` (typed `DeviceState` and `u64` `transport_id`), `track_devices` / `track_devices_long` |
 | ✅ Shell & Binary Streams | `shell`, `exec_stream` / `exec_bytes` (zero `\r\n` mangling), `shell_v2_session` / `shell_v2` |
-| ✅ Native File Sync | Native `sync:SEND` / `sync:RECV` / `STAT` / `LIST` (zero external `adb` subprocesses) |
+| ✅ Native File Sync | Native `sync:SEND` / `sync:RECV` / `STAT` / `LIST` (zero external `adb` subprocesses) with progress callbacks, cancellation, and opt-in transfer I/O timeouts |
 | ✅ Port Forwarding & Direct Sockets | `forward` / `forward_list` / `forward_remove` / `forward_remove_all`, `reverse` / `reverse_list` / `reverse_remove` / `reverse_remove_all`, `create_connection` |
 | ✅ Zero-Tempfile Screenshots | Returns raw PNG `Vec<u8>` via `exec:screencap -p` by default, with optional `image` decoding to `RgbImage` |
 

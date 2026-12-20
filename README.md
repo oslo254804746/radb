@@ -15,7 +15,7 @@ A production-grade async Rust implementation of [openatx/adbutils](https://githu
 
 ```toml
 [dependencies]
-radb = "0.2.0"
+radb = "0.3.0"
 ```
 
 ### 示例代码
@@ -70,7 +70,7 @@ fn main() -> AdbResult<()> {
 | ✅ 短连接模型 | `AdbClient` 存储 `SocketAddr`，每次请求独立建连，彻底消除单连接 `EOF` |
 | ✅ 设备管理与热插拔 | `devices` / `devices_long`（完整 `DeviceState` 与 `u64` `transport_id`）、`track_devices` / `track_devices_long` |
 | ✅ Shell 与二进制流 | `shell`、`exec_stream` / `exec_bytes`（零 `\r\n` 篡改）、`shell_v2_session` / `shell_v2` |
-| ✅ 原生文件传输 | 原生 `sync:SEND` / `sync:RECV` / `STAT` / `LIST`（零外部 `adb` 子进程） |
+| ✅ 原生文件传输 | 原生 `sync:SEND` / `sync:RECV` / `STAT` / `LIST`（零外部 `adb` 子进程），支持进度回调、取消传输与可选传输空闲超时 |
 | ✅ 端口转发与直连 | `forward` / `forward_list` / `forward_remove` / `forward_remove_all`、`reverse` / `reverse_list` / `reverse_remove` / `reverse_remove_all`、`create_connection` |
 | ✅ 零落盘截图 | 默认通过 `exec:screencap -p` 直接返回原始 PNG `Vec<u8>`，可选 `image` 特性解码为 `RgbImage` |
 
