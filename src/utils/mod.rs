@@ -47,7 +47,10 @@ pub fn start_adb_server_result() -> AdbResult<()> {
         return Ok(());
     }
     let path = adb_path()?;
-    let output = Command::new(path).arg("start-server").output()?;
+    let mut cmd = Command::new(path);
+    cmd.arg("start-server");
+    hide_console_window(&mut cmd);
+    let output = cmd.output()?;
     if output.status.success() {
         Ok(())
     } else {
@@ -56,4 +59,18 @@ pub fn start_adb_server_result() -> AdbResult<()> {
             String::from_utf8_lossy(&output.stderr).to_string(),
         ))
     }
+}
+
+/// On Windows, spawning `adb.exe` from a GUI process (e.g. a Total
+/// Commander WFX plugin) pops a visible console window. CREATE_NO_WINDOW
+/// keeps the server start invisible.
+pub(crate) fn hide_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
